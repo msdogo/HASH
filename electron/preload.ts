@@ -9,6 +9,7 @@ import type {
   CaptureRecordStopInput,
   CaptureScreenshotInput,
   DeviceKeyeventInput,
+  DeviceRotateInput,
   MirrorStartInput,
   MirrorStopInput,
   AppsDetailInput,
@@ -26,9 +27,11 @@ import type {
   LocalFileStatInput,
   LocalListInput,
   SettingsGetDeviceCwdInput,
+  SettingsSetClipboardShortcutsInput,
   SettingsSetDeviceCwdInput,
   SettingsSetDownloadDirInput,
   SettingsSetScrcpyArgsInput,
+  SettingsSetWindowScaleInput,
   TransferEnqueueInput,
   TransferIdInput,
 } from '../src/shared/api-contract'
@@ -36,7 +39,7 @@ import type { BatchRunData } from '../src/shared/batch'
 import type { CaptureResult, RecordStarted } from '../src/shared/capture'
 import type { AppDetail, AppEntry, InstallProgress } from '../src/shared/apps'
 import type { DragOutFailure, DragOutProgress } from '../src/shared/drag'
-import type { MirrorEvent, MirrorSession } from '../src/shared/mirror'
+import type { MirrorEvent, MirrorSession, ScreenSize } from '../src/shared/mirror'
 import type { DevicesChangedBatch, DevicesListData, FsListData, IpcResult } from '../src/shared/types'
 import type { FsOpData, FsRemoveFactsData, LocalFileStat, LocalListData } from '../src/shared/file-ops'
 import type { SettingsData } from '../src/shared/settings'
@@ -194,6 +197,22 @@ export function buildApi(deps: PreloadDeps): DshApi {
        */
       setScrcpyArgs: (payload: SettingsSetScrcpyArgsInput): Promise<IpcResult<SettingsData>> =>
         deps.invoke(CH.SETTINGS_SET_SCRCPY_ARGS, payload) as Promise<IpcResult<SettingsData>>,
+      /**
+       * 开 / 关「Ctrl 当复制粘贴快捷键」（投屏剪贴板）。
+       *
+       * 与 setScrcpyArgs 同构：写成功才返回新快照，失败时一个字节都不写。
+       */
+      setClipboardCtrlShortcuts: (
+        payload: SettingsSetClipboardShortcutsInput,
+      ): Promise<IpcResult<SettingsData>> =>
+        deps.invoke(CH.SETTINGS_SET_CLIPBOARD_SHORTCUTS, payload) as Promise<IpcResult<SettingsData>>,
+      /**
+       * 写「投屏窗口大小」档位（全局一套）。
+       *
+       * 与上面两条同构：写成功才返回新快照，失败时一个字节都不写。
+       */
+      setWindowScale: (payload: SettingsSetWindowScaleInput): Promise<IpcResult<SettingsData>> =>
+        deps.invoke(CH.SETTINGS_SET_WINDOW_SCALE, payload) as Promise<IpcResult<SettingsData>>,
       /* ---- R9：按设备记住上次停留的目录 ---- */
       /** 读该设备上次停留的目录；空串 = 没有记录（不是错误）。 */
       getDeviceCwd: (payload: SettingsGetDeviceCwdInput): Promise<IpcResult<string>> =>
@@ -340,6 +359,11 @@ export function buildApi(deps: PreloadDeps): DshApi {
        */
       pressKey: (payload: DeviceKeyeventInput): Promise<IpcResult<void>> =>
         deps.invoke(CH.DEVICE_KEYEVENT, payload) as Promise<IpcResult<void>>,
+      /**
+       * 切横竖屏。载荷只有 serial，方向由主进程决定（见 api-contract 的说明）。
+       */
+      rotate: (payload: DeviceRotateInput): Promise<IpcResult<ScreenSize>> =>
+        deps.invoke(CH.DEVICE_ROTATE, payload) as Promise<IpcResult<ScreenSize>>,
     },
     mirror: {
       /** 开始投屏（幂等：已在该设备上投屏时返回已有会话）。 */

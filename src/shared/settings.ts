@@ -1,4 +1,5 @@
 import type { AdbState, AdbSource } from './types'
+import type { MirrorWindowScale } from './mirror'
 
 /**
  * 设置页与「默认下载路径」的共享类型与纯规则（R2-2）。
@@ -86,6 +87,27 @@ export interface SettingsData {
    * 渲染层不自己写一份：默认值将来要改，改一处就够。
    */
   defaultScrcpyArgs: string
+  /**
+   * 「Ctrl 交给手机」开关（投屏剪贴板）。
+   *
+   * true（默认）= --shortcut-mod=lalt,lsuper：Ctrl 不进 scrcpy 的快捷键修饰键，
+   * 于是 Ctrl+A / Ctrl+C / Ctrl+V 原样转发给手机，由设备上的应用自己响应；
+   * scrcpy 在转发 Ctrl+V 前仍会先把电脑剪贴板同步进设备，双向同步照旧。
+   *
+   * false = --shortcut-mod=lalt,lsuper,lctrl：退回让 scrcpy 拦下 Ctrl 的老行为
+   * （改为给设备发 COPY / PASTE 键码）。只有「开启后设备上按键确实没反应」时才试它。
+   */
+  clipboardCtrlShortcuts: boolean
+  /**
+   * 投屏窗口大小档位（small / medium / large = 50% / 70% / 100%）。
+   *
+   * 读的时候坏值已降级成 DEFAULT_MIRROR_WINDOW_SCALE，所以拿到的一定是三个合法档位之一。
+   *
+   * 生效时机：下一次「算窗口尺寸」的时候 —— 重开投屏窗口、设备转屏、
+   * 或点「重置窗口大小」。已经开着的窗口不会当场变形（那是启动参数级的设置，
+   * 与 scrcpyArgs / clipboardCtrlShortcuts 同一条限制）。
+   */
+  windowScale: MirrorWindowScale
 }
 
 /* ============ 绝对路径判定（shared 不能 import node:path） ============ */

@@ -80,6 +80,22 @@ export const CH = {
    * 「一个通道一件事」在这里同样是精确校验的前提。
    */
   SETTINGS_SET_SCRCPY_ARGS: 'settings:set-scrcpy-args',
+  /**
+   * invoke：开 / 关「Ctrl 当复制粘贴快捷键」（投屏剪贴板）。
+   *
+   * 独立一条而不是并进 set-scrcpy-args：那个通道收的是一行原始参数文本（长度校验），
+   * 这里收的是一个布尔（类型校验）。合成一条就得在里面分情况，
+   * 而「一个通道一件事」正是这里每层校验都精确的前提。
+   */
+  SETTINGS_SET_CLIPBOARD_SHORTCUTS: 'settings:set-clipboard-shortcuts',
+  /**
+   * invoke：写「投屏窗口大小」档位（small / medium / large）。
+   *
+   * 又是一条独立通道而不是并进上面那条：那个收布尔，这个收三选一的枚举。
+   * 「一个通道一件事」在这里同样是精确校验的前提 —— 合并就得在 handler 里
+   * 先判类型再分情况，等于把 zod 的形状校验手写一遍。
+   */
+  SETTINGS_SET_WINDOW_SCALE: 'settings:set-window-scale',
   /** invoke：弹出目录选择框挑默认下载路径（取消返回空串，不改本地栏）。 */
   SETTINGS_PICK_DOWNLOAD_DIR: 'settings:pick-download-dir',
   /** invoke：恢复默认下载路径（写回系统「下载」目录）。 */
@@ -177,6 +193,14 @@ export const CH = {
    * 而这条只接受六个枚举值。两者的权限面差一个数量级，绝不能共用。
    */
   DEVICE_KEYEVENT: 'device:keyevent',
+  /*
+   * 横竖屏切换（投屏侧边栏顶部的按钮）。
+   *
+   * 与 DEVICE_KEYEVENT 分开一条通道：那条收的是「六个枚举按键」，这条只收一个
+   * serial —— 转到哪个方向由主进程按设备**当前朝向**决定，渲染层既不传角度、
+   * 也不传命令，注入面与按键通道一样小。
+   */
+  DEVICE_ROTATE: 'device:rotate',
   /* ---- scrcpy 投屏 ---- */
   /** invoke：开始投屏（幂等：已在投屏则返回已有会话）。 */
   MIRROR_START: 'mirror:start',
@@ -208,6 +232,8 @@ export const INVOKE_CHANNELS = [
   CH.SETTINGS_GET,
   CH.SETTINGS_SET_DOWNLOAD_DIR,
   CH.SETTINGS_SET_SCRCPY_ARGS,
+  CH.SETTINGS_SET_CLIPBOARD_SHORTCUTS,
+  CH.SETTINGS_SET_WINDOW_SCALE,
   CH.SETTINGS_PICK_DOWNLOAD_DIR,
   CH.SETTINGS_RESET_DOWNLOAD_DIR,
   // R9：按设备记住上次停留的目录
@@ -250,6 +276,7 @@ export const INVOKE_CHANNELS = [
   CH.WINDOW_OPEN_SETTINGS,
   // 设备按键 + 投屏
   CH.DEVICE_KEYEVENT,
+  CH.DEVICE_ROTATE,
   CH.MIRROR_START,
   CH.MIRROR_STOP,
   CH.MIRROR_LIST,

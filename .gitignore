@@ -12,3 +12,9 @@ build-info.json
 *.tsbuildinfo
 # 假 adb 是测试替身：源码随仓库走（保证用例可复现），编译产物不入库
 .fakeadbfiles/*.exe
+# 第三方源码参考（escrcpy，约 190 MB）：只为查实现细节下载，不参与构建
+escrcpy-src/
+# 历史安装包备份（约 1 GB）：release/ 已忽略，这个目录同样不入库
+release2/
+# 本机排查投屏时的一次性调试产物（脚本 / 截图 / 日志）
+tmp-*

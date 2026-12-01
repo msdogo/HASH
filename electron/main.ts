@@ -20,9 +20,14 @@ import { startRecorder, STOP_COMMANDS } from './capture/recorder'
 import { RECORD_START_TIMEOUT_MS } from '../src/shared/capture'
 import { AppsService } from './apps/service'
 import { createKeyService } from './device/keys'
+import { createRotationService } from './device/rotate'
 import { createOrientationProbe } from './mirror/orientation'
 import { createMirrorService } from './mirror/service'
-import { DEFAULT_SCRCPY_ARGS } from '../src/shared/mirror'
+import {
+  DEFAULT_CLIPBOARD_CTRL_SHORTCUTS,
+  DEFAULT_MIRROR_WINDOW_SCALE,
+  DEFAULT_SCRCPY_ARGS,
+} from '../src/shared/mirror'
 import { locateScrcpy } from './mirror/binary'
 import { probeScrcpyVersion, startScrcpy } from './mirror/runner'
 import { createMirrorWindowManager } from './mirror/window'
@@ -216,6 +221,10 @@ function settings(): ReturnType<typeof createSettingsStore> {
       defaultDownloadDir: app.getPath('downloads'),
       // 「投屏参数」的默认值：用户第一次打开设置页看到的就是这一行，可删可改
       defaultScrcpyArgs: DEFAULT_SCRCPY_ARGS,
+      // 默认「Ctrl 交给手机」：这样 Ctrl+A / Ctrl+C / Ctrl+V 才是设备上真按键
+      defaultClipboardCtrlShortcuts: DEFAULT_CLIPBOARD_CTRL_SHORTCUTS,
+      // 投屏窗口大小的默认档位：中档（70%），横屏不再顶满整块屏
+      defaultWindowScale: DEFAULT_MIRROR_WINDOW_SCALE,
     })
   }
   return settingsStore
@@ -425,6 +434,22 @@ const keyService = createKeyService({
 })
 
 /**
+ * 横竖屏切换服务（投屏侧边栏顶部的按钮）。
+ *
+ * 复用 orientationProbe：这次改动要「问设备当前朝向」的地方有三处
+ * （切之前判方向、切之后回读、投屏窗口的转屏跟随），共用同一份 dumpsys 解析，
+ * 方向语义不会漂移。
+ *
+ * adbPath 同样走 getter：构造时机早于自检完成。
+ */
+const rotationService = createRotationService({
+  devices,
+  clientFor: (serial) => createClient(serial),
+  adbPath: () => (adbState.state === 'ok' ? adbState.path : ''),
+  screenOf: (serial, adb) => orientationProbe.screenOf(serial, adb),
+})
+
+/**
  * 投屏窗口管理器（每台设备一个窗口）。
  *
  * 与 mirrorService 分开：service 只管「scrcpy 进程活不活」，
@@ -449,6 +474,30 @@ const mirrorWindows = createMirrorWindowManager({
       console.warn('[mirror] 关窗口时结束投屏失败：' + String(err))
     })
   },
+  /*
+   * 转屏跟随：窗口管理器每 1.5 秒问一次设备当前朝向（见 window.ts 的 orientationTimer）。
+   * 复用同一个探测器，失败时它自己回退默认尺寸（永不 reject）。
+   */
+  screenOf: async (serial) => orientationProbe.screenOf(serial, adbState.state === 'ok' ? adbState.path : ''),
+  /*
+   * 窗口大小档位：**每次算尺寸时现取**，不在建管理器时读一次。
+   *
+   * 与 getExtraArgs 同一条理由：设置是用户随时可改的，缓存下来就会出现
+   * 「改了设置、得重启应用才生效」。这里取到的值只影响下一次
+   * 「重开窗口 / 转屏 / 重置窗口大小」算出来的尺寸。
+   */
+  getWindowScale: () => settings().getWindowScale(),
+  /*
+   * 窗口尺寸记忆：用户手拉过之后按「设备 × 朝向」记住，下次投屏/转屏优先用记忆。
+   *
+   * 与 getWindowScale 同样每次现取 settings()，不缓存 —— 三个方法都是读/写
+   * electron-store，本身已经是内存对象，套一层缓存只会带来"改了不生效"。
+   */
+  getMirrorSize: (serial, orientation) => settings().getMirrorSize(serial, orientation),
+  setMirrorSize: (serial, orientation, size) =>
+    settings().setMirrorSize(serial, orientation, size),
+  clearMirrorSize: (serial, orientation) =>
+    settings().clearMirrorSize(serial, orientation),
   onEmbedFailed: (serial, reason) => {
     /*
      * 嵌入失败：把窗口关掉并结束会话。
@@ -508,6 +557,13 @@ const mirrorService = createMirrorService({
    * 缓存下来就会出现「改了设置、重启应用才生效」这种说不清的行为。
    */
   getExtraArgs: () => settings().getScrcpyArgs(),
+  /*
+   * 剪贴板开关：与自定义参数一样每次启动现取。
+   *
+   * 它是「Ctrl+C / Ctrl+V 在投屏窗口里 = 在手机上复制 / 粘贴」的总闸门，
+   * 用户关掉之后下一次投屏就不该再带 lctrl（不带它，Ctrl 会照常发给设备）。
+   */
+  getClipboardCtrlShortcuts: () => settings().getClipboardCtrlShortcuts(),
   emit: (event) => {
     /*
      * 会话事件 → 窗口 + 渲染层，两条路都要走。
@@ -959,12 +1015,19 @@ app.whenReady().then(async () => {
               getDefaultScrcpyArgs: () => settings().getDefaultScrcpyArgs(),
               setScrcpyArgs: (raw) => settings().setScrcpyArgs(raw),
               resetScrcpyArgs: () => settings().resetScrcpyArgs(),
+              // 投屏剪贴板开关（全局一套）：与上面同一份设置文件、同一条降级范式
+              getClipboardCtrlShortcuts: () => settings().getClipboardCtrlShortcuts(),
+              setClipboardCtrlShortcuts: (enabled) => settings().setClipboardCtrlShortcuts(enabled),
+              // 投屏窗口大小档位（全局一套）：同上，一份设置文件、同一条降级范式
+              getWindowScale: () => settings().getWindowScale(),
+              setWindowScale: (scale) => settings().setWindowScale(scale),
             },
             transfer: transfer.controller,
             batch: batchService,
             capture: captureService,
             apps: appsService,
             keys: keyService,
+            rotate: rotationService,
             mirror: mirrorService,
             /*
              * 投屏会话变化 → 所有窗口。

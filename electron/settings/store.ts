@@ -2,6 +2,14 @@ import Store from 'electron-store'
 import { existsSync, statSync } from 'node:fs'
 import { E_INVALID_PATH, E_NOT_FOUND } from '../../src/shared/errors'
 import { isAbsolutePath } from '../../src/shared/settings'
+import {
+  DEFAULT_MIRROR_WINDOW_SCALE,
+  isMirrorWindowScale,
+  isMirrorWindowSize,
+  type MirrorOrientation,
+  type MirrorWindowScale,
+  type MirrorWindowSize,
+} from '../../src/shared/mirror'
 
 /**
  * 设置持久化（R2-2）：唯一职责是「默认下载路径」的读写与坏值降级。
@@ -36,6 +44,20 @@ export interface SettingsStoreDeps {
    * 它不需要知道默认参数具体是什么，也就不该因为那个常量改了而重新编译。
    */
   defaultScrcpyArgs: string
+  /**
+   * 「Ctrl 当复制粘贴快捷键」的默认值（生产传 src/shared/mirror.ts 的
+   * DEFAULT_CLIPBOARD_CTRL_SHORTCUTS）。
+   *
+   * 与 defaultScrcpyArgs 同理由调用方注入：存储层不该知道默认值是 true 还是 false，
+   * 也就不该因为那个常量改了而重新编译。省略时按「开」处理 ——
+   * 这个开关的产品默认值是开的，缺省成 false 会让注入漏写变成一次静默的功能回退。
+   */
+  defaultClipboardCtrlShortcuts?: boolean
+  /**
+   * 「投屏窗口大小」的默认档位（生产传 src/shared/mirror.ts 的
+   * DEFAULT_MIRROR_WINDOW_SCALE）。省略时按那个常量处理。
+   */
+  defaultWindowScale?: MirrorWindowScale
   /** 告警出口（测试可注入以断言「坏值只记一次」）。缺省 console.warn。 */
   warn?: (message: string) => void
 }
@@ -98,6 +120,39 @@ export interface SettingsStore {
    * 长度上限由 IPC 层的 zod 管（500），存储层不重复设一个不同的上限。
    */
   setScrcpyArgs(raw: string): string
+  /**
+   * 「Ctrl 当复制粘贴快捷键」开关（投屏剪贴板）。
+   *
+   * 读取时坏值（存成字符串 / 数字）已降级成 deps 给的默认值，所以拿到的一定是布尔。
+   */
+  getClipboardCtrlShortcuts(): boolean
+  /** 写开关；返回实际写入的值。 */
+  setClipboardCtrlShortcuts(enabled: boolean): boolean
+  /**
+   * 「投屏窗口大小」档位（small / medium / large = 50% / 70% / 100%）。
+   *
+   * 坏值（存成不认识的字符串 / 数字 / null）已在读取时降级成
+   * DEFAULT_MIRROR_WINDOW_SCALE，所以拿到的一定是三个合法档位之一。
+   */
+  getWindowScale(): MirrorWindowScale
+  /** 写档位；返回实际写入的值。 */
+  setWindowScale(scale: MirrorWindowScale): MirrorWindowScale
+  /**
+   * 读某个设备某个朝向「用户手动调整过」的窗口内容区尺寸（DIP）。
+   *
+   * 没记过（首次投屏 / 从没手拉过 / 记的值是坏值）返回 null，
+   * 调用方据此回退到自动算式（videoSizeFor → windowFitSize）。
+   */
+  getMirrorSize(serial: string, orientation: MirrorOrientation): MirrorWindowSize | null
+  /** 记住一次用户手拉的尺寸；坏值（非正数 / NaN）拒绝写入。 */
+  setMirrorSize(serial: string, orientation: MirrorOrientation, size: MirrorWindowSize): void
+  /**
+   * 忘掉记忆。
+   *
+   * 省略 orientation = 忘掉这台设备的**两个朝向**（「重置窗口大小」用这个，
+   * 否则重置完下次开窗又变回他手拉的大尺寸 —— 用户会觉得重置没用）。
+   */
+  clearMirrorSize(serial: string, orientation?: MirrorOrientation): void
   /** 存储文件路径（诊断 / 报告用，不参与判定）。 */
   storagePath(): string
 }
@@ -130,6 +185,9 @@ export function createSettingsStore(deps: SettingsStoreDeps): SettingsStore {
     downloadDir?: string
     deviceCwds?: Record<string, string>
     scrcpyArgs?: string
+    clipboardCtrlShortcuts?: boolean
+    windowScale?: string
+    mirrorSizes?: Record<string, { width: number; height: number }>
   }>({
     cwd: deps.filePath,
     name: SETTINGS_FILE_NAME,
@@ -147,6 +205,25 @@ export function createSettingsStore(deps: SettingsStoreDeps): SettingsStore {
       downloadDir: { type: 'string' },
       deviceCwds: { type: 'object' },
       scrcpyArgs: { type: 'string' },
+      // 剪贴板开关：布尔。schema 会把类型错的值（例如手改成字符串）清成 undefined，
+      // 于是它走 getClipboardCtrlShortcuts 的「没设过 → 默认值」分支，不会崩。
+      clipboardCtrlShortcuts: { type: 'boolean' },
+      /*
+       * 投屏窗口大小：三个档位之一。
+       *
+       * 这里只能声明 type: 'string' —— electron-store 的 ajv schema 表达得了
+       * "是字符串"，但把 enum 写在这里会让"手改成不认识的档位"变成读取期抛错；
+       * 而我们要的是降级（见 getWindowScale 的白名单）。所以值域校验在下面自己做。
+       */
+      windowScale: { type: 'string' },
+      /*
+       * 投屏窗口尺寸记忆：serial|朝向 → { width, height }。
+       *
+       * 与 deviceCwds 同形（键事先不可枚举），所以 schema 只声明「顶层是对象」，
+       * 每个值由下面的 getMirrorSize 自己验（正有限数）。手改坏一个值不该
+       * 让整个设置文件读不出来。
+       */
+      mirrorSizes: { type: 'object' },
     },
   })
 
@@ -258,6 +335,114 @@ export function createSettingsStore(deps: SettingsStoreDeps): SettingsStore {
   }
 
   /**
+   * 读窗口尺寸记忆表；整体坏值（不是对象 / 是数组）当作空表，并只告警一次。
+   *
+   * 与 readDeviceCwds 同构：返回 undefined 表示「根本没有这张表」；
+   * 对调用方来说两者都等于「没记过」，但告警口径不同，所以不合并成空对象。
+   */
+  const readMirrorSizes = (): Record<string, unknown> | undefined => {
+    const raw = store.get('mirrorSizes')
+    if (raw === undefined) return undefined
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+      warnOnce(
+        'mirror-sizes:not-object',
+        '[settings] 投屏窗口尺寸记忆不是对象：' + JSON.stringify(raw) + '，已忽略全部记忆',
+      )
+      return undefined
+    }
+    return raw as Record<string, unknown>
+  }
+
+  /**
+   * 整表写回。
+   *
+   * 单独包一层只为类型：conf 的 `set` 对**已知键**要求 value 与泛型字段严格同型，
+   * 而我们读回来的是 `Record<string, unknown>`（要逐个验）。断言在函数边界上收口，
+   * 比在两处调用点各写一遍 as 更好审 —— 每个值在写入前都已过 isMirrorWindowSize。
+   */
+  const writeMirrorSizes = (map: Record<string, unknown>): void => {
+    store.set('mirrorSizes', map as Record<string, { width: number; height: number }>)
+  }
+
+  /** 记忆键：设备序列号 + 朝向。横竖各存一套，转屏时互不覆盖。 */
+  const mirrorSizeKey = (serial: string, orientation: MirrorOrientation): string =>
+    serial.trim() + '|' + orientation
+
+  const getMirrorSize = (
+    serial: string,
+    orientation: MirrorOrientation,
+  ): MirrorWindowSize | null => {
+    // 空序列号不可能有记忆（setMirrorSize 也拒绝写），直接当作没记过，免得拼出垃圾键
+    if (serial.trim() === '') return null
+    const map = readMirrorSizes()
+    if (map === undefined) return null
+    const key = mirrorSizeKey(serial, orientation)
+    const stored = map[key]
+    if (stored === undefined) return null
+    /*
+     * 记忆值是用户可手改的，所以这里必须自己验（schema 只声明顶层是对象）：
+     * 0 / 负数 / NaN / 字符串都会让 setContentSize 算出 0×0 的窗口。
+     * 验不过就当作没记过，让调用方回退到自动算式。
+     */
+    if (!isMirrorWindowSize(stored)) {
+      warnOnce(
+        'mirror-size:not-size:' + key,
+        '[settings] 设备 ' + key + ' 的窗口尺寸记忆不是正数尺寸：' + JSON.stringify(stored) + '，已忽略',
+      )
+      return null
+    }
+    // 取整：setContentSize 收整数，带小数的记忆值会让每次开窗尺寸都差一点、看起来在抖
+    return { width: Math.round(stored.width), height: Math.round(stored.height) }
+  }
+
+  const setMirrorSize = (
+    serial: string,
+    orientation: MirrorOrientation,
+    size: MirrorWindowSize,
+  ): void => {
+    const key = mirrorSizeKey(serial, orientation)
+    if (serial.trim() === '') return
+    if (!isMirrorWindowSize(size)) {
+      warnOnce(
+        'mirror-size:set-not-size:' + key,
+        '[settings] 拒绝把非法尺寸记为 ' + key + ' 的窗口记忆：' + JSON.stringify(size),
+      )
+      return
+    }
+    // 读-改-写，保留其它设备与另一朝向的记忆
+    const map = readMirrorSizes() ?? {}
+    writeMirrorSizes({
+      ...map,
+      [key]: { width: Math.round(size.width), height: Math.round(size.height) },
+    })
+  }
+
+  const clearMirrorSize = (serial: string, orientation?: MirrorOrientation): void => {
+    const trimmed = serial.trim()
+    if (trimmed === '') return
+    const map = readMirrorSizes()
+    if (map === undefined) return
+    /*
+     * 省略 orientation = 两个朝向都忘掉（「重置窗口大小」走这条）：
+     * 只清当前朝向的话，用户重置后转一次屏又变回他手拉的大窗口，重置像没生效。
+     */
+    const prefix = trimmed + '|'
+    const next: Record<string, unknown> = {}
+    let removed = 0
+    for (const [key, value] of Object.entries(map)) {
+      const drop = orientation === undefined ? key.startsWith(prefix) : key === prefix + orientation
+      if (drop) {
+        removed += 1
+        continue
+      }
+      next[key] = value
+    }
+    // 没命中就不写盘：避免每次关闭窗口都把整张表重写一遍
+    if (removed === 0) return
+    writeMirrorSizes(next)
+  }
+
+  /**
    * 读自定义 scrcpy 参数。
    *
    * electron-store 的 schema 会把**类型错**的值（例如存成数字）清成 undefined，
@@ -285,6 +470,65 @@ export function createSettingsStore(deps: SettingsStoreDeps): SettingsStore {
     return value
   }
 
+  /**
+   * 「Ctrl 当复制粘贴快捷键」的默认值。
+   *
+   * deps 没给时按 true：这个开关的默认行为是开着（否则用户第一次投屏就会发现
+   * Ctrl+V 什么都不做，而设置页上又写着「默认已开启」）。
+   */
+  const defaultClipboardCtrlShortcuts = deps.defaultClipboardCtrlShortcuts ?? true
+
+  const getClipboardCtrlShortcuts = (): boolean => {
+    const stored = store.get('clipboardCtrlShortcuts')
+    // 没设过（首次启动 / 整个文件坏掉）→ 默认值。与「用户显式关掉」是两件事。
+    if (stored === undefined) return defaultClipboardCtrlShortcuts
+    if (typeof stored !== 'boolean') {
+      warnOnce(
+        'clipboard-ctrl-shortcuts:not-boolean',
+        '[settings] 剪贴板快捷键开关不是布尔值：' + JSON.stringify(stored) + '，已按默认值处理',
+      )
+      return defaultClipboardCtrlShortcuts
+    }
+    return stored
+  }
+
+  const setClipboardCtrlShortcuts = (enabled: boolean): boolean => {
+    store.set('clipboardCtrlShortcuts', enabled)
+    return enabled
+  }
+
+  /**
+   * 「投屏窗口大小」的默认档位。
+   *
+   * 与上面两个默认值同理由调用方注入（存储层不该知道默认是 medium）；
+   * 缺省也按 medium —— 注入漏写时退化成产品默认值，而不是变成一个不认识的档位。
+   */
+  const defaultWindowScale = deps.defaultWindowScale ?? DEFAULT_MIRROR_WINDOW_SCALE
+
+  const getWindowScale = (): MirrorWindowScale => {
+    const stored = store.get('windowScale')
+    // 没设过（首次启动 / 类型被 schema 清掉 / 整个文件坏掉）→ 默认档位
+    if (stored === undefined) return defaultWindowScale
+    /*
+     * 白名单而不是 typeof 检查：设置文件是用户可编辑的，
+     * 手改成 "huge" 这种"是字符串但不认识的档位"必须降级 ——
+     * 否则界面会渲染出一个选中项不存在的单选框（三个选项全不勾）。
+     */
+    if (!isMirrorWindowScale(stored)) {
+      warnOnce(
+        'window-scale:not-allowed',
+        '[settings] 投屏窗口大小档位不认识：' + JSON.stringify(stored) + '，已按默认档位处理',
+      )
+      return defaultWindowScale
+    }
+    return stored
+  }
+
+  const setWindowScale = (scale: MirrorWindowScale): MirrorWindowScale => {
+    store.set('windowScale', scale)
+    return scale
+  }
+
   return {
     getDownloadDir,
     getDefaultDownloadDir: () => deps.defaultDownloadDir,
@@ -296,6 +540,13 @@ export function createSettingsStore(deps: SettingsStoreDeps): SettingsStore {
     getDefaultScrcpyArgs: () => deps.defaultScrcpyArgs,
     setScrcpyArgs,
     resetScrcpyArgs: () => setScrcpyArgs(deps.defaultScrcpyArgs),
+    getClipboardCtrlShortcuts,
+    setClipboardCtrlShortcuts,
+    getWindowScale,
+    setWindowScale,
+    getMirrorSize,
+    setMirrorSize,
+    clearMirrorSize,
     storagePath: () => store.path,
   }
 }

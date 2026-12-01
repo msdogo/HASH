@@ -28,7 +28,28 @@ const resetBlock = resetStart < 0 ? '' : source.slice(resetStart, source.indexOf
 describe('重置窗口大小恢复投屏成功时的尺寸', () => {
   it('成功路径记录 getContentSize() 的结果', () => {
     expect(source).toContain('const [defaultWidth, defaultHeight] = win.getContentSize()')
-    expect(source).toContain('entry.defaultSize = { width: defaultWidth, height: defaultHeight }')
+    expect(source).toContain(
+      'entry.defaultSize = autoDefaultSize ?? { width: defaultWidth, height: defaultHeight }',
+    )
+  })
+
+  it('有记忆时记录的是自动算式尺寸，不是记忆尺寸', () => {
+    /*
+     * 0.11.18 的缺陷：开窗用了记忆值 → getContentSize() 返回的就是记忆值 →
+     * 重置把它设回同一个数，记忆清了窗口没动，看着像「重置失效」。
+     * 守两件事：自动尺寸被单独算出来、且优先被记进 defaultSize。
+     */
+    expect(source).toContain('let autoDefaultSize: { width: number; height: number } | null = null')
+    expect(source).toContain('if (remembered !== null) {')
+    // 实际落地一次（而不是估算）：差几像素会被 fitRect 摊成黑边
+    expect(source).toContain('autoDefaultSize = fitContentIntoWorkArea(win, autoWanted)')
+    // 转屏那两处同理：fitted 可能是记忆值，必须存 autoSize。
+    // 断言要带 'entry.defaultSize = ' 前缀：target 那一行也含 { width: fitted.width, ... }，
+    // 裸子串会误判成「还在存 fitted」。
+    expect(source).not.toContain(
+      'entry.defaultSize = { width: fitted.width, height: fitted.height }',
+    )
+    expect(source).toContain('entry.defaultSize = { width: autoSize.width, height: autoSize.height }')
   })
 
   it('记录发生在按实测视频尺寸 setContentSize 之后', () => {
@@ -37,7 +58,17 @@ describe('重置窗口大小恢复投屏成功时的尺寸', () => {
      * （它用 measureStableVideoRect 的实测值）。记在它之前 = 记到建窗时的推算值
      * = 523 而不是 539，缺陷原样复发。
      */
-    const setFitted = source.indexOf('win.setContentSize(fitted.width, fitted.height)')
+    /*
+     * 那次「按实测视频尺寸夹进屏幕可用区域」的操作现在收在 fitContentIntoWorkArea 里
+     * （它内部要两趟量边框才能把窗口真正塞进屏幕，见该函数注释），
+     * 所以这里断言辅助函数被调用、且记录发生在它之后。
+     */
+    /*
+     * 这里只锚到函数名，不锚完整的一行调用：那次调用因为是「档位比例」的第 5 个
+     * 位置参数而被拆成了多行（读起来更清楚），行程式的字面量锚点会随着换行失效，
+     * 而它想守的是「先按实测尺寸定尺寸、后记录」这个顺序。
+     */
+    const setFitted = source.indexOf('fitContentIntoWorkArea(')
     const record = source.indexOf('win.getContentSize()')
     expect(setFitted).toBeGreaterThan(-1)
     expect(record).toBeGreaterThan(-1)

@@ -52,6 +52,56 @@ export const SCRCPY_OFFSCREEN_Y = -32000
 export const DEFAULT_MAX_SIZE = 1920
 
 /**
+ * 「投屏窗口大小」的三个档位。
+ *
+ * ===== 为什么要这个东西（用户反馈）=====
+ * 横向投屏时窗口宽度是「视频宽 + 侧边栏」，视频长边又被顶到 1920，
+ * 于是在 1920 宽的屏幕上窗口正好顶满整块屏 —— 用户的原话是
+ * 「横屏屏幕的宽高太大了」。竖屏窗口只有 443x908，对比之下横屏显得特别夸张。
+ *
+ * 所以给一个用户可选的档位，默认 70%：横屏窗口约 1400x647，四周留白，
+ * 竖屏几乎不受影响（它本来就被 maxHeight 钳住，不是被宽度顶满的）。
+ */
+export type MirrorWindowScale = 'small' | 'medium' | 'large'
+
+/**
+ * 档位 → 画面缩放比例。
+ *
+ * 注意这个比例**只作用于画面那部分**，侧边栏与顶栏不缩：
+ * 56px 的侧边栏要放六个按键，缩到 28px 就点不准了；顶栏文字同理。
+ * 见 windowFitSize 的实现。
+ */
+export const MIRROR_WINDOW_SCALE_RATIO: Record<MirrorWindowScale, number> = {
+  small: 0.5,
+  medium: 0.7,
+  large: 1,
+}
+
+/** 默认档位：中档（70%）。首次启动、以及存储里是坏值时都用它。 */
+export const DEFAULT_MIRROR_WINDOW_SCALE: MirrorWindowScale = 'medium'
+
+/** 三个档位的固定顺序（界面按这个顺序排，测试按它断言）。 */
+export const MIRROR_WINDOW_SCALES: MirrorWindowScale[] = ['small', 'medium', 'large']
+
+/**
+ * 这个值是不是合法档位。
+ *
+ * 存储层用它做白名单校验：设置文件是用户可编辑的，写进一个不存在的档位
+ * （比如手改成 "huge"）时必须降级回默认值，而不是让界面渲染出一个空选项。
+ */
+export function isMirrorWindowScale(value: unknown): value is MirrorWindowScale {
+  return value === 'small' || value === 'medium' || value === 'large'
+}
+
+/**
+ * windowFitSize 的默认高度上限（DIP）。
+ *
+ * 提出来是因为调用方现在还要传比例（第 5 个参数），
+ * 而 JS 的位置参数不能跳过一个 —— 把 900 抄到每个调用点必然会有一天对不上。
+ */
+export const DEFAULT_WINDOW_MAX_HEIGHT = 900
+
+/**
  * 「投屏参数」输入框的默认值（用户第一次打开设置页看到的就是它）。
  *
  * ===== 为什么放在这里而不是硬编码进 buildScrcpyArgs =====
@@ -67,6 +117,59 @@ export const DEFAULT_MAX_SIZE = 1920
  * 那几条改了会让嵌入或设备隔离直接失效，所以用户写不了；这条只是行为偏好。
  */
 export const DEFAULT_SCRCPY_ARGS = '--no-mouse-hover'
+
+/**
+ * scrcpy 的「快捷键修饰键」：左 Alt / 左 Super —— **刻意不含 Ctrl**。
+ *
+ * ===== 为什么 Ctrl 不能进来（0.11.4 踩过的坑）=====
+ * scrcpy 的规则是：只要按住快捷键修饰键，那个键就归 scrcpy 自己处理、不再转发给设备。
+ * 把 lctrl 加进来之后：
+ *   - Ctrl+C 变成只发一个 Android「COPY 键码」，而不少固件（实测 DJI RC Plus 2 /
+ *     华为 JAD-AL50）**忽略程序化注入的键码** —— 按下去什么都没发生；
+ *   - Ctrl+V 走 scrcpy 自己的「写设备剪贴板 + 注入 PASTE」，应用收不到真实按键。
+ * 用户要的却是「Ctrl+A / Ctrl+C / Ctrl+V 由手机上的应用自己响应」。
+ *
+ * 把 Ctrl 让给手机之后，scrcpy 仍会在转发 Ctrl+V 之前先把电脑剪贴板同步进设备
+ * （input_manager.c：clipboard_autosync && is_ctrl_v → set_device_clipboard，然后照常转发按键），
+ * 所以「电脑复制 → 手机粘贴」照样成立，而且 Ctrl+A / Ctrl+C 都是真按键。
+ *
+ * Alt / Super 仍然保留：没有它们，scrcpy 自己的窗口快捷键（全屏、旋转…）就没了。
+ */
+export const SCRCPY_SHORTCUT_MOD = 'lalt,lsuper'
+
+/**
+ * 「让 scrcpy 拦下 Ctrl」的兼容档修饰键：左 Alt / 左 Super / 左 Ctrl。
+ *
+ * 只给「设备端应用完全不响应 Ctrl 组合键」的老设备当退路：此时 Ctrl+C / Ctrl+V
+ * 变成 scrcpy 注入的 COPY / PASTE 键码 —— 能用的设备上有效，忽略注入键码的固件上依然无效。
+ */
+export const SCRCPY_LEGACY_CTRL_SHORTCUT_MOD = 'lalt,lsuper,lctrl'
+
+/**
+ * 「Ctrl 交给手机」开关的默认值：开。
+ *
+ * 开（推荐）= Ctrl+C / Ctrl+A / Ctrl+V 原样转发给手机，由应用自己响应，
+ * 这也是 escrcpy 那类工具「键盘映射正常」的原因；
+ * 关 = 退回 0.11.4 的老行为，让 scrcpy 把 Ctrl 当自己的快捷键，仅在老设备上试。
+ */
+export const DEFAULT_CLIPBOARD_CTRL_SHORTCUTS = true
+
+/**
+ * 键盘注入模式：UHID（把 PC 键盘模拟成设备的物理 USB 键盘）。
+ *
+ * ===== 为什么不用默认的 sdk 模式 =====
+ * sdk 模式走 Android API 层注入（KeyEvent/文本事件），部分固件（实测 DJI RC Plus 2 /
+ * Android 11）会**忽略程序化注入的 COPY 键码** —— 用户在 PC 上按 Ctrl+A / Ctrl+C，
+ * 设备上的选区与剪贴板纹丝不动，「全选复制」整条链路失效。
+ *
+ * UHID 模式下按键以真实 HID 键盘事件进入设备，Ctrl+A / Ctrl+C / Ctrl+V 由
+ * 设备端应用自己响应，绕开固件对注入键码的忽略；剪贴板同步仍走
+ * scrcpy 默认的 clipboard-autosync（设备剪贴板一变就同步回 PC），链路不变。
+ *
+ * 放在固定参数区，用户仍可在设置页自定义参数里用 --keyboard=sdk 覆盖：
+ * buildScrcpyArgs 检测到 extraArgs 里已有 --keyboard 时会自动让位（见下）。
+ */
+export const SCRCPY_KEYBOARD_MODE = 'uhid'
 
 /**
  * 可选的最大分辨率档位。
@@ -157,6 +260,53 @@ export function fitRect(available: Rect, videoWidth: number, videoHeight: number
 }
 
 /**
+ * 两个矩形是不是「同一块地方」（逐边比较，默认容差 1 像素）。
+ *
+ * 只给窗口管理器的**自愈**判定用：子窗口该在哪、实际在哪，差一两个像素属于
+ * DIP → 物理像素换算里的取整抖动（fitRect 用 Math.round/Math.floor），
+ * 不值得每 500ms 挪一次 —— 那样画面会持续微抖。差得多才说明真被外部改过。
+ */
+export function sameRect(a: Rect, b: Rect, tolerance = 1): boolean {
+  return (
+    Math.abs(a.x - b.x) <= tolerance &&
+    Math.abs(a.y - b.y) <= tolerance &&
+    Math.abs(a.width - b.width) <= tolerance &&
+    Math.abs(a.height - b.height) <= tolerance
+  )
+}
+
+/**
+ * 缓动曲线：ease-out cubic（起步快、收尾慢）。
+ *
+ * 转屏补间用它而不是线性插值：人眼对尾段的减速更敏感，加一点缓出，
+ * 窗口像是被「甩」到目标尺寸而不是匀速推开 —— 这是「自然」观感的来源。
+ *
+ * @param t 进度 0..1（越界会被夹住，调用方不必自己钳）
+ */
+export function easeOutCubic(t: number): number {
+  const ratio = t <= 0 ? 0 : t >= 1 ? 1 : t
+  const rest = 1 - ratio
+  return 1 - rest * rest * rest
+}
+
+/**
+ * 两个矩形之间按进度线性插值（四个分量各自插值，结果取整）。
+ *
+ * x/y 与宽高一起插值：只补宽度不补位置的话，窗口会在动画最后一帧
+ * 「跳」到正确位置（setContentSize 不动左上角），看上去比瞬跳更糟。
+ */
+export function lerpRect(from: Rect, to: Rect, t: number): Rect {
+  const ratio = t <= 0 ? 0 : t >= 1 ? 1 : t
+  const at = (a: number, b: number): number => Math.round(a + (b - a) * ratio)
+  return {
+    x: at(from.x, to.x),
+    y: at(from.y, to.y),
+    width: at(from.width, to.width),
+    height: at(from.height, to.height),
+  }
+}
+
+/**
  * 视频区在窗口里的位置（可用区域）。
  *
  * 三个减项都对应屏幕上真实存在的东西，少减一个就会被原生子窗口盖住：
@@ -192,20 +342,26 @@ export function availableRect(
  * 这样默认打开就严丝合缝；用户拉窗口时再由 fitRect 居中（那时黑边是用户自己的选择）。
  *
  * @param maxHeight 屏幕可用高度的上限（DIP），防止 4K 设备把窗口撑出屏幕。
+ * @param ratio     画面缩放比例（1 = 原始大小）。来自设置页的「投屏窗口大小」，
+ *   **只缩画面**：侧边栏与顶栏保持固定像素，否则小档下按钮会小到点不准。
  */
 export function windowFitSize(
   videoWidth: number,
   videoHeight: number,
   scaleFactor: number,
-  maxHeight = 900,
+  maxHeight = DEFAULT_WINDOW_MAX_HEIGHT,
+  ratio = 1,
 ): { width: number; height: number } {
   const scale = scaleFactor > 0 ? scaleFactor : 1
   // 退化输入 → 给一个能用的默认值，不要算出 0×0 的窗口（用户会以为程序没启动）
   if (videoWidth <= 0 || videoHeight <= 0) return { width: 420, height: 780 }
 
-  // 视频换算到 DIP 后再加上顶栏/侧边栏
-  let width = Math.round(videoWidth / scale) + SIDEBAR_WIDTH
-  let height = Math.round(videoHeight / scale) + HEADER_HEIGHT
+  // 比例越界（0 / 负数 / 大于 1）一律按 1 处理：宁可窗口大，也不要缩成一条缝
+  const shrink = ratio > 0 && ratio <= 1 ? ratio : 1
+
+  // 视频换算到 DIP、按档位缩放后再加上顶栏/侧边栏（后两者不缩）
+  let width = Math.round((videoWidth * shrink) / scale) + SIDEBAR_WIDTH
+  let height = Math.round((videoHeight * shrink) / scale) + HEADER_HEIGHT
 
   // 太高就按比例缩回去（不能只压高度，否则画面被拉伸）
   if (height > maxHeight) {
@@ -221,6 +377,89 @@ export function windowFitSize(
     height = Math.round(height * ratio)
   }
   return { width, height }
+}
+
+/**
+ * 把窗口尺寸钳进屏幕可用区域（DIP）。
+ *
+ * ===== 为什么 windowFitSize 不够（真机踩到的）=====
+ * windowFitSize 只钳高度（maxHeight=900），宽度是「视频宽 / scale + 侧边栏」算出来的。
+ * 设备转成横屏时视频是 1920 档（videoSizeFor 的长边上限），在 1920 宽的屏幕上
+ * 算出的窗口宽 ≈ 1959 DIP —— 比屏幕还宽，窗口右侧直接被推出屏幕外，
+ * 用户看到的是「转屏后窗口一半在屏幕外，按钮点不到」。
+ *
+ * 实测：竖屏窗口 427×900 → 转横屏后 1956×900，右边界 1990 > 1920。
+ * 而**首次打开**不会：那条路径用的是实测的视频矩形（约 1384×768），本来就更小。
+ * 所以这个钳制专门为「按设备分辨率推算尺寸」的路径补上。
+ *
+ * 按比例缩（不是只压宽），否则画面被拉伸。
+ *
+ * @param workArea 屏幕可用区域（**DIP**）。Electron 的 screen 模块一律返回 DIP
+ *   （Display.workAreaSize 就是 DIP），而 windowFitSize 的返回值也是 DIP、
+ *   win.setContentSize 收的也是 DIP —— 三者同一口径，这里不再二次换算。
+ * @param frame    窗口边框占的额外宽高（DIP）。size 是**内容区**尺寸，
+ *   但屏幕上占到的是内容区 + 边框。真机实测：内容区 1920 时外框 1928，
+ *   右边界 1928 > 1920 —— 只差 8px，窗口右边仍被切掉一点。默认 0（无边框）。
+ */
+export function clampToWorkArea(
+  size: { width: number; height: number },
+  workArea: { width: number; height: number },
+  frame: { width: number; height: number } = { width: 0, height: 0 },
+): { width: number; height: number } {
+  const availWidth = Math.floor(workArea.width - Math.max(0, frame.width))
+  const availHeight = Math.floor(workArea.height - Math.max(0, frame.height))
+  // 测不到可用区域（0/负）时原样返回：宁可窗口偏大，也不要把窗口缩成 0
+  if (availWidth <= 0 || availHeight <= 0 || size.width <= 0 || size.height <= 0) return size
+  const ratio = Math.min(1, availWidth / size.width, availHeight / size.height)
+  if (ratio >= 1) return size
+  return {
+    width: Math.max(1, Math.round(size.width * ratio)),
+    height: Math.max(1, Math.round(size.height * ratio)),
+  }
+}
+
+/**
+ * 把窗口挪回屏幕可用区域内（DIP）。
+ *
+ * ===== 为什么夹了尺寸还得夹位置（真机截图暴露的）=====
+ * clampToWorkArea 只保证窗口**装得下**，但 Electron 的 setContentSize 保持左上角不动。
+ * 竖屏窗口在屏幕右侧（x=738），转横屏后宽度变成 1920 —— 右边界 2674 远超 1920，
+ * 用户看到的是「画面一半在屏幕外、右上角的关闭按钮点不到」。
+ * 所以尺寸夹完之后，位置也要跟着夹一次。
+ *
+ * 优先级：先保证左边可见，再保证右边可见（窗口比屏幕宽时以左边为准，
+ * 因为侧边栏按钮在左侧，是必须能点到的）。
+ *
+ * @param bounds   窗口当前的屏幕坐标与尺寸（DIP）
+ * @param workArea 屏幕可用区域（DIP，Electron Display.workArea 就是这个口径）
+ */
+export function clampWindowPosition(
+  bounds: Rect,
+  workArea: Rect,
+  frame: { width: number; height: number } = { width: 0, height: 0 },
+): { x: number; y: number } {
+  /*
+   * ===== 为什么右下边界要按「内容区 + 边框」算（真机缺陷）=====
+   * frame:false 的窗口在 Windows 上有一圈约 8px/边的不可见缩放边框，
+   * 但 Electron 的 getBounds() 对这类窗口只返回内容区尺寸。
+   * 于是按内容宽判「放得下」会把它放行到 x = 屏幕宽 - 内容宽（实测 17），
+   * 真实外框右边界随即变成 17 + 1920 = 1937 > 1920 —— 窗口右边被推出屏幕。
+   * 左上同理让出半个边框：外框比内容区左右各多出 frame.width / 2。
+   *
+   * frame 缺省 0 时与旧行为完全一致（无边框场景不变）。
+   */
+  const extraWidth = Math.max(0, Math.round(frame.width))
+  const extraHeight = Math.max(0, Math.round(frame.height))
+  const insetX = Math.round(extraWidth / 2)
+  const insetY = Math.round(extraHeight / 2)
+  const minX = workArea.x + insetX
+  const minY = workArea.y + insetY
+  const maxX = workArea.x + workArea.width - bounds.width - (extraWidth - insetX)
+  const maxY = workArea.y + workArea.height - bounds.height - (extraHeight - insetY)
+  return {
+    x: Math.max(minX, Math.min(bounds.x, maxX)),
+    y: Math.max(minY, Math.min(bounds.y, maxY)),
+  }
 }
 
 /**
@@ -278,6 +517,81 @@ export function videoSizeFor(screen: ScreenSize, maxSize: number): ScreenSize {
     width: Math.max(1, Math.round(screen.width * scale)),
     height: Math.max(1, Math.round(screen.height * scale)),
   }
+}
+
+/**
+ * 这份尺寸是不是竖向（高 ≥ 宽）。
+ *
+ * 用「高 ≥ 宽」而不是「高 > 宽」：正方形（投影仪 1:1）按竖屏处理 ——
+ * 它没有可翻转的横竖之分，判成竖屏能让「切一下」的行为仍然是确定的。
+ */
+export function isPortraitScreen(screen: ScreenSize): boolean {
+  return screen.height >= screen.width
+}
+
+/**
+ * 窗口尺寸记忆的朝向键（横 / 竖）。
+ *
+ * ===== 为什么要按朝向分开记（用户需求）=====
+ * 用户的原话是「记住上一次横竖屏当时我手动调整的窗口宽高」——
+ * 横屏下他手拉成 1200x800 是为了看表格，竖屏下拉成 460x908 是为了贴边。
+ * 只记一个尺寸的话，转一次屏就把他另一个朝向的形状覆盖掉了。
+ */
+export type MirrorOrientation = 'portrait' | 'landscape'
+
+/** 记住的投屏窗口**内容区**尺寸（DIP，不含窗口边框，与 setContentSize 同口径）。 */
+export interface MirrorWindowSize {
+  width: number
+  height: number
+}
+
+/**
+ * 这份屏幕尺寸属于哪个朝向键。
+ *
+ * 用 isPortraitScreen 同一判据（高 ≥ 宽即竖），保证「记录」与「读取」
+ * 永远落在同一个键上 —— 两处判据不一致会让记忆静默失效。
+ */
+export function orientationOf(screen: ScreenSize): MirrorOrientation {
+  return isPortraitScreen(screen) ? 'portrait' : 'landscape'
+}
+
+/**
+ * 这份值能不能当窗口尺寸记忆用。
+ *
+ * 记忆落在用户可手改的 settings.json 里，所以读回来什么都可能有：
+ * 字符串、0、负数、NaN、缺字段。校验不过就当作「没记过」，
+ * 让调用方回退到自动算式 —— 绝不拿一个坏值去 setContentSize（会算出 0×0 的窗口）。
+ */
+export function isMirrorWindowSize(value: unknown): value is MirrorWindowSize {
+  if (typeof value !== 'object' || value === null) return false
+  const candidate = value as { width?: unknown; height?: unknown }
+  const usable = (n: unknown): n is number =>
+    typeof n === 'number' && Number.isFinite(n) && n > 0
+  return usable(candidate.width) && usable(candidate.height)
+}
+
+/**
+ * 用户手动拉窗口之后，多久没有新动作才把它记下来（毫秒）。
+ *
+ * 拖拽一次实测触发 30+ 次 resize；每次都写盘既是无谓 IO，也会把中间态
+ * （比如刚拖到 500px 就松手）记下来。400ms 是「松手了」与「还在拖」的折中。
+ */
+export const MIRROR_SIZE_MEMORY_DEBOUNCE_MS = 400
+
+/**
+ * 两份尺寸的**朝向**是否一致（都为横，或都为竖）。
+ *
+ * ===== 为什么只比朝向，不比具体像素 =====
+ * 转屏跟随的唯一触发条件就是「横竖翻转了」。同一朝向内的尺寸变化（分屏、导航栏
+ * 收起、分辨率被改成非标准值）不该把投屏窗口重新捏一遍 —— 那会让用户正在看的
+ * 窗口莫名其妙跳尺寸，而画面本身其实还是同一个方向。
+ *
+ * 任一份尺寸退化（0 或负）时返回 true（当作「没变」）：宁可不动作，
+ * 也不要在测不到尺寸的时刻去重排窗口。
+ */
+export function sameOrientation(a: ScreenSize, b: ScreenSize): boolean {
+  if (a.width <= 0 || a.height <= 0 || b.width <= 0 || b.height <= 0) return true
+  return isPortraitScreen(a) === isPortraitScreen(b)
 }
 
 /** 探测不出分辨率时的回退值（常见竖屏手机 1080×1920，缩到 1024 长边）。 */
@@ -356,6 +670,11 @@ export interface ScrcpyArgsInput {
   /** 最大分辨率（长边像素）。 */
   maxSize: number
   /**
+   * 是否把左 Ctrl 也当成 scrcpy 的快捷键修饰键（决定 Ctrl+C / Ctrl+V 是否等于
+   * 「在手机上复制 / 粘贴」）。省略时按 {@link DEFAULT_CLIPBOARD_CTRL_SHORTCUTS} 处理。
+   */
+  clipboardCtrlShortcuts?: boolean
+  /**
    * 用户在设置里填的自定义参数（已过 parseScrcpyExtraArgs 过滤）。
    *
    * 追加在**固定参数之后**：固定参数是嵌入与多设备隔离的前提，
@@ -374,6 +693,7 @@ export interface ScrcpyArgsInput {
  * 也避免与设备的音频焦点打架。
  */
 export function buildScrcpyArgs(input: ScrcpyArgsInput): string[] {
+  const ctrlShortcuts = input.clipboardCtrlShortcuts !== false
   return [
     '-s',
     input.serial,
@@ -388,6 +708,22 @@ export function buildScrcpyArgs(input: ScrcpyArgsInput): string[] {
     '--window-y=' + String(SCRCPY_OFFSCREEN_Y),
     '--no-audio',
     '--max-size=' + String(input.maxSize),
+    /*
+     * 剪贴板的关键一行：修饰键**不含** Ctrl，把 Ctrl 留给手机上的应用自己响应。
+     * scrcpy 会在转发 Ctrl+V 之前先把电脑剪贴板同步进设备，双向同步照样成立。
+     * 关掉开关则退回「让 scrcpy 拦下 Ctrl」的老行为（仅老设备兼容用）。
+     * 放在固定参数区（而不是 extraArgs 之后），是为了让用户仍能在自定义参数里
+     * 用 --shortcut-mod 覆盖它 —— 这是唯一需要覆盖它的场景。
+     */
+    '--shortcut-mod=' + (ctrlShortcuts ? SCRCPY_SHORTCUT_MOD : SCRCPY_LEGACY_CTRL_SHORTCUT_MOD),
+    /*
+     * UHID 键盘：让 Ctrl+A / Ctrl+C 成为设备端真实响应的物理键盘事件。
+     * 若用户已在自定义参数里写了 --keyboard（任何模式），我们这条自动让位 ——
+     * scrcpy 对重复的 --keyboard 会报「duplicate option」，宁可少一条也不能让它起不来。
+     */
+    ...(input.extraArgs?.some((a) => /^--keyboard(=.*)?$/.test(a))
+      ? ([] as const)
+      : (['--keyboard=' + SCRCPY_KEYBOARD_MODE] as const)),
     // 自定义参数放最后：我们自己的固定参数优先，用户值只做追加
     ...(input.extraArgs ?? []),
   ]

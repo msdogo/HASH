@@ -178,6 +178,7 @@ const messages: Record<string, string> = {
   'window.restore': '还原',
   'window.close': '关闭',
   'mirror.resetSize': '重置窗口大小',
+  'mirror.rotate': '切换横竖屏',
   // ---- 托盘（关闭 = 退到后台之后的唯一入口）----
   'tray.show': '显示主界面',
   'tray.quit': '退出',
@@ -344,6 +345,23 @@ const messages: Record<string, string> = {
   'settings.scrcpyArgs.reset': '恢复默认',
   'settings.scrcpyArgs.empty': '当前没有自定义参数',
   'settings.scrcpyArgs.reserved': '这些参数会影响投屏窗口的嵌入，会被忽略：',
+  /*
+   * 投屏剪贴板：默认开，所以文案要说清「关掉会失去什么」，
+   * 而不是「打开能得到什么」—— 用户来这里只可能是想关它。
+   */
+  'settings.clipboard.title': '投屏剪贴板',
+  'settings.clipboard.ctrl': 'Ctrl+A / Ctrl+C / Ctrl+V 交给手机自己处理',
+  'settings.clipboard.desc': '开启后：在投屏窗口里按 Ctrl+V，手机当前输入框就会粘贴电脑剪贴板的内容；手机上复制的文字，在电脑上 Ctrl+V 就能粘出来。改完需要关掉投屏窗口重新打开才生效',
+  'settings.clipboard.offHint': '已关闭（旧兼容模式）：Ctrl 改由投屏程序自己拦截，它只会给手机发一个「复制 / 粘贴」指令，很多设备会忽略这条指令。除非开启后确实按键无反应，否则请保持开启',
+  /*
+   * 投屏窗口大小：三个档位只缩画面，侧边栏与顶栏不变 ——
+   * 所以文案说的是「窗口」，注释里那句「按钮大小不变」要留给实现者解释。
+   */
+  'settings.windowScale.title': '投屏窗口大小',
+  'settings.windowScale.desc': '只影响投屏窗口，按手机屏幕的 50% / 70% / 100% 显示。侧边栏与顶栏的按钮大小不变。改完对下一次打开的投屏窗口、以及设备转屏时生效',
+  'settings.windowScale.small': '小（50%）',
+  'settings.windowScale.medium': '中（70%）',
+  'settings.windowScale.large': '大（100%）',
   'settings.adb.title': 'adb 状态',
   'settings.adb.source': '来源',
   'settings.adb.path': '路径',

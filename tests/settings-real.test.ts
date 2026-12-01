@@ -7,7 +7,7 @@ import path from 'node:path'
 import { AdbClient } from '../electron/adb/client'
 import { TransferService } from '../electron/transfer/service'
 import { createSettingsStore } from '../electron/settings/store'
-import { DEFAULT_SCRCPY_ARGS } from '../src/shared/mirror'
+import { DEFAULT_MIRROR_WINDOW_SCALE, DEFAULT_SCRCPY_ARGS } from '../src/shared/mirror'
 import { downloadDirForDownload } from '../src/shared/settings'
 import { shellQuote } from '../electron/adb/shellsafe'
 import { acquireDeviceLock, deviceSkipMessage, resolveSerial } from './device-lock'
@@ -127,6 +127,8 @@ describe.skipIf(skip)('真机：普通下载落到设置里的默认下载路径
       adb: { state: 'checking' },
       scrcpyArgs: '',
       defaultScrcpyArgs: '',
+      clipboardCtrlShortcuts: true,
+      windowScale: DEFAULT_MIRROR_WINDOW_SCALE,
     })
     expect(target).toBe(settingsDir)
 
@@ -193,6 +195,8 @@ describe.skipIf(skip)('真机：普通下载落到设置里的默认下载路径
         adb: { state: 'checking' },
         scrcpyArgs: '',
         defaultScrcpyArgs: '',
+        clipboardCtrlShortcuts: true,
+        windowScale: DEFAULT_MIRROR_WINDOW_SCALE,
       })
       expect(target).toBe(defaultDir)
 

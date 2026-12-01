@@ -86,6 +86,14 @@ export interface MirrorServiceDeps {
    * 每次 start 现取 —— 用户可能刚在设置里改完就点了投屏。
    */
   getExtraArgs?: () => string
+  /**
+   * 「Ctrl 当复制粘贴快捷键」开关（投屏双向剪贴板）。
+   *
+   * 可缺省：缺省当**开**（与设置层同一个默认值），既有测试不必全部补桩。
+   * 每次 start 现取 —— 与自定义参数同理，用户改完设置立刻点投屏就要生效。
+   * 它是布尔而不是「参数文本」：这不是用户能随便写的东西，只有开 / 关两种。
+   */
+  getClipboardCtrlShortcuts?: () => boolean
   /** 推事件给渲染层。 */
   emit: (event: MirrorEvent) => void
   /** 时间源（注入以便测试确定 startedAt）。 */
@@ -178,6 +186,13 @@ export function createMirrorService(deps: MirrorServiceDeps): MirrorService {
         serial,
         token,
         maxSize: DEFAULT_MAX_SIZE,
+        /*
+         * 剪贴板开关：缺省当开 = 「Ctrl 交给手机」。
+         *
+         * 开时不把 Ctrl 加进 --shortcut-mod，Ctrl+A / Ctrl+C / Ctrl+V 才是设备上的真按键；
+         * 关掉才退回「让 scrcpy 拦下 Ctrl、改为注入 COPY / PASTE 键码」的老行为。
+         */
+        clipboardCtrlShortcuts: deps.getClipboardCtrlShortcuts?.() !== false,
         extraArgs: extra.args,
       })
 
