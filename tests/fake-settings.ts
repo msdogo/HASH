@@ -1,6 +1,11 @@
 import type { SettingsController } from '../electron/ipc/handlers'
 import type { SettingsData } from '../src/shared/settings'
-import { DEFAULT_SCRCPY_ARGS } from '../src/shared/mirror'
+import {
+  DEFAULT_CLIPBOARD_CTRL_SHORTCUTS,
+  DEFAULT_MIRROR_WINDOW_SCALE,
+  DEFAULT_SCRCPY_ARGS,
+  type MirrorWindowScale,
+} from '../src/shared/mirror'
 
 /**
  * 假设置控制器：只为满足 HandlerDeps。
@@ -32,6 +37,10 @@ export function fakeSettings(over: {
   scrcpyArgs?: string
   /** 默认参数（缺省与生产一致，用真实的 DEFAULT_SCRCPY_ARGS）。 */
   defaultScrcpyArgs?: string
+  /** 剪贴板快捷键开关（缺省 = 生产默认值，开着）。 */
+  clipboardCtrlShortcuts?: boolean
+  /** 投屏窗口大小档位（缺省 = 生产默认值，中档）。 */
+  windowScale?: MirrorWindowScale
 } = {}): SettingsController & { calls: Array<{ method: string; args: unknown[] }> } {
   const calls: Array<{ method: string; args: unknown[] }> = []
   // R9：设备目录表（fake 只做「存进去读出来」，不做校验 —— 校验是存储层的被测对象）
@@ -41,6 +50,8 @@ export function fakeSettings(over: {
   const appVersion = over.appVersion ?? '9.9.9-fixture'
   const defaultScrcpyArgs = over.defaultScrcpyArgs ?? DEFAULT_SCRCPY_ARGS
   let scrcpyArgs = over.scrcpyArgs ?? defaultScrcpyArgs
+  let clipboardCtrlShortcuts = over.clipboardCtrlShortcuts ?? DEFAULT_CLIPBOARD_CTRL_SHORTCUTS
+  let windowScale = over.windowScale ?? DEFAULT_MIRROR_WINDOW_SCALE
   return {
     calls,
     getAppVersion: () => { calls.push({ method: 'getAppVersion', args: [] }); return appVersion },
@@ -81,6 +92,24 @@ export function fakeSettings(over: {
       scrcpyArgs = defaultScrcpyArgs
       return scrcpyArgs
     },
+    getClipboardCtrlShortcuts: () => {
+      calls.push({ method: 'getClipboardCtrlShortcuts', args: [] })
+      return clipboardCtrlShortcuts
+    },
+    setClipboardCtrlShortcuts: (enabled) => {
+      calls.push({ method: 'setClipboardCtrlShortcuts', args: [enabled] })
+      clipboardCtrlShortcuts = enabled
+      return enabled
+    },
+    getWindowScale: () => {
+      calls.push({ method: 'getWindowScale', args: [] })
+      return windowScale
+    },
+    setWindowScale: (scale) => {
+      calls.push({ method: 'setWindowScale', args: [scale] })
+      windowScale = scale
+      return scale
+    },
   }
 }
 
@@ -93,6 +122,8 @@ export function fakeSettingsData(over: Partial<SettingsData> = {}): SettingsData
     adb: { state: 'ok', source: 'path', path: 'C:/platform-tools/adb.exe', version: '1.0.41' },
     scrcpyArgs: DEFAULT_SCRCPY_ARGS,
     defaultScrcpyArgs: DEFAULT_SCRCPY_ARGS,
+    clipboardCtrlShortcuts: DEFAULT_CLIPBOARD_CTRL_SHORTCUTS,
+    windowScale: DEFAULT_MIRROR_WINDOW_SCALE,
     ...over,
   }
 }

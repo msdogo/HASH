@@ -1,7 +1,8 @@
 import type { KeyService } from '../../electron/device/keys'
+import type { RotationService } from '../../electron/device/rotate'
 import type { MirrorService } from '../../electron/mirror/service'
 import type { DeviceKey } from '../../src/shared/device-key'
-import { DEFAULT_SCREEN, type MirrorSession } from '../../src/shared/mirror'
+import { DEFAULT_SCREEN, type MirrorSession, type ScreenSize } from '../../src/shared/mirror'
 
 /**
  * HandlerDeps 里「按键 + 投屏」三项的测试替身。
@@ -14,6 +15,7 @@ import { DEFAULT_SCREEN, type MirrorSession } from '../../src/shared/mirror'
  */
 export function stubMirrorDeps(): {
   keys: KeyService
+  rotate: RotationService
   mirror: MirrorService
   emitMirror: () => void
   resetMirrorSize: (event: unknown, serial: string) => void
@@ -37,8 +39,21 @@ export function stubMirrorDeps(): {
     onDeviceChanged: async (): Promise<void> => undefined,
     dispose: async (): Promise<void> => undefined,
   }
+  /*
+   * 横竖屏切换的替身：直接把传入尺寸按长宽对调返回（真实现会去问设备）。
+   *
+   * 用「对调」而不是固定值：只关心别的通道的 IPC 测试不该因为这一项写死
+   * 而拿到一个与设备无关的假尺寸；对调至少保持「转一下就换了朝向」这条语义。
+   */
+  const rotate: RotationService = {
+    rotate: async (): Promise<ScreenSize> => ({
+      width: DEFAULT_SCREEN.height,
+      height: DEFAULT_SCREEN.width,
+    }),
+  }
   return {
     keys,
+    rotate,
     mirror,
     emitMirror: (): void => undefined,
     /*

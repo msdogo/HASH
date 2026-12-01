@@ -217,6 +217,138 @@ describe('自定义投屏参数：settings:set-scrcpy-args', () => {
   })
 })
 
+/*
+ * 投屏剪贴板开关的 IPC 面：一个布尔值，从渲染层的 checkbox 走到设置文件。
+ *
+ * 这一层要证明的不是「能存」（那是 settings-store 的事），而是
+ * 「入参真的被透传、坏入参一个字节都不写、控制器抛错不穿过 ipcMain.handle」。
+ */
+describe('投屏剪贴板开关：settings:set-clipboard-shortcuts', () => {
+  it('入参透传给控制器，并返回带新值的快照', async () => {
+    const settings = fakeSettings({ clipboardCtrlShortcuts: true })
+    const h = harness({}, { settings })
+    const result = await h.invoke(CH.SETTINGS_SET_CLIPBOARD_SHORTCUTS, { enabled: false }) as {
+      ok: boolean
+      data: SettingsData
+    }
+    expect(result.ok).toBe(true)
+    expect(settings.calls.find((c) => c.method === 'setClipboardCtrlShortcuts')?.args).toEqual([false])
+    // 界面据此直接更新勾选态，不必再 get 一次
+    expect(result.data.clipboardCtrlShortcuts).toBe(false)
+  })
+
+  it('重新打开 → 快照回到 true', async () => {
+    const settings = fakeSettings({ clipboardCtrlShortcuts: false })
+    const h = harness({}, { settings })
+    const result = await h.invoke(CH.SETTINGS_SET_CLIPBOARD_SHORTCUTS, { enabled: true }) as {
+      ok: boolean
+      data: SettingsData
+    }
+    expect(result.ok).toBe(true)
+    expect(result.data.clipboardCtrlShortcuts).toBe(true)
+  })
+
+  it('类型不对（不是布尔）→ E_BAD_ARGS，且**不调用**控制器', async () => {
+    const settings = fakeSettings()
+    const h = harness({}, { settings })
+    for (const bad of [1, 'true', null, undefined]) {
+      const result = await h.invoke(CH.SETTINGS_SET_CLIPBOARD_SHORTCUTS, { enabled: bad }) as {
+        ok: boolean
+        error: string
+      }
+      expect(result.ok, String(bad)).toBe(false)
+      expect(result.error, String(bad)).toBe(E_BAD_ARGS)
+    }
+    expect(settings.calls.some((c) => c.method === 'setClipboardCtrlShortcuts')).toBe(false)
+  })
+
+  it('控制器抛异常 → 收敛成错误码，不穿过 ipcMain.handle', async () => {
+    const settings = fakeSettings()
+    settings.setClipboardCtrlShortcuts = () => { throw new Error(E_NOT_FOUND) }
+    const h = harness({}, { settings })
+    const result = await h.invoke(CH.SETTINGS_SET_CLIPBOARD_SHORTCUTS, { enabled: false }) as {
+      ok: boolean
+      error: string
+    }
+    expect(result.ok).toBe(false)
+    expect(result.error).toBe(E_NOT_FOUND)
+  })
+
+  it('settings:get 的快照里带当前开关值（界面首屏要用）', async () => {
+    const h = harness({}, { settings: fakeSettings({ clipboardCtrlShortcuts: false }) })
+    const result = await h.invoke(CH.SETTINGS_GET, null) as { ok: boolean; data: SettingsData }
+    expect(result.ok).toBe(true)
+    expect(result.data.clipboardCtrlShortcuts).toBe(false)
+  })
+})
+
+/*
+ * 投屏窗口大小档位：「入参真的被透传、坏入参一个字节都不写、控制器抛错不穿过 ipcMain.handle」。
+ *
+ * 这里比剪贴板那条多一层：档位是**封闭集合**，所以 zod 用 z.enum —— 
+ * "Medium" 这种大小写错误必须在这里就被拒（E_BAD_ARGS），
+ * 而不是静默落盘、再在读取时被白名单降级回默认（那样用户点的「中」看起来没生效）。
+ */
+describe('投屏窗口大小：settings:set-window-scale', () => {
+  it('入参透传给控制器，并返回带新值的快照', async () => {
+    const settings = fakeSettings({ windowScale: 'medium' })
+    const h = harness({}, { settings })
+    const result = await h.invoke(CH.SETTINGS_SET_WINDOW_SCALE, { scale: 'large' }) as {
+      ok: boolean
+      data: SettingsData
+    }
+    expect(result.ok).toBe(true)
+    expect(settings.calls.find((c) => c.method === 'setWindowScale')?.args).toEqual(['large'])
+    expect(result.data.windowScale).toBe('large')
+  })
+
+  it('三个档位都能写进去', async () => {
+    const settings = fakeSettings()
+    const h = harness({}, { settings })
+    for (const scale of ['small', 'medium', 'large'] as const) {
+      const result = await h.invoke(CH.SETTINGS_SET_WINDOW_SCALE, { scale }) as {
+        ok: boolean
+        data: SettingsData
+      }
+      expect(result.ok, scale).toBe(true)
+      expect(result.data.windowScale, scale).toBe(scale)
+    }
+  })
+
+  it('不认识的档位 → E_BAD_ARGS，且**不调用**控制器（一个字节都不写）', async () => {
+    const settings = fakeSettings()
+    const h = harness({}, { settings })
+    for (const bad of ['huge', 'Medium', 'SMALL', '', 1, null, undefined]) {
+      const result = await h.invoke(CH.SETTINGS_SET_WINDOW_SCALE, { scale: bad }) as {
+        ok: boolean
+        error: string
+      }
+      expect(result.ok, String(bad)).toBe(false)
+      expect(result.error, String(bad)).toBe(E_BAD_ARGS)
+    }
+    expect(settings.calls.some((c) => c.method === 'setWindowScale')).toBe(false)
+  })
+
+  it('控制器抛异常 → 收敛成错误码，不穿过 ipcMain.handle', async () => {
+    const settings = fakeSettings()
+    settings.setWindowScale = () => { throw new Error(E_NOT_FOUND) }
+    const h = harness({}, { settings })
+    const result = await h.invoke(CH.SETTINGS_SET_WINDOW_SCALE, { scale: 'small' }) as {
+      ok: boolean
+      error: string
+    }
+    expect(result.ok).toBe(false)
+    expect(result.error).toBe(E_NOT_FOUND)
+  })
+
+  it('settings:get 的快照里带当前档位（界面首屏要用）', async () => {
+    const h = harness({}, { settings: fakeSettings({ windowScale: 'small' }) })
+    const result = await h.invoke(CH.SETTINGS_GET, null) as { ok: boolean; data: SettingsData }
+    expect(result.ok).toBe(true)
+    expect(result.data.windowScale).toBe('small')
+  })
+})
+
 describe('R7 版本号：settingsSnapshot 的 appVersion 来自控制器的 getAppVersion', () => {
   /*
    * 这一组证明的是**行为**：版本号是「控制器的返回值」透传出来的，而不是 IPC 层

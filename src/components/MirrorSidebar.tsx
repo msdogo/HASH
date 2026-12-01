@@ -1,6 +1,6 @@
 import { SIDEBAR_KEYS, type DeviceKey } from '@shared/device-key'
 import { t } from '@shared/i18n'
-import { ArrowLeft, Circle, Home, Layers, Volume1, Volume2 } from 'lucide-react'
+import { ArrowLeft, Circle, Home, Layers, RotateCw, Volume1, Volume2 } from 'lucide-react'
 
 /**
  * 投屏窗口左侧的竖排按键栏（六个键）。
@@ -48,6 +48,15 @@ export interface MirrorSidebarProps {
   busyKey?: DeviceKey | null
   /** 设备是否可用（离线时全部禁用，而不是让用户点了没反应）。 */
   disabled?: boolean
+  /**
+   * 切换设备横竖屏。
+   *
+   * 可选：不传就不渲染这个按钮 —— 有测试直接把 MirrorSidebar 当纯按键栏渲染
+   * （数 disabled 个数），那些用例不该被一个与按键无关的按钮影响。
+   */
+  onRotate?: () => void
+  /** 正在切换中（防连点：转屏命令本身要几百毫秒才生效）。 */
+  rotating?: boolean
 }
 
 export function MirrorSidebar(props: MirrorSidebarProps) {
@@ -60,6 +69,34 @@ export function MirrorSidebar(props: MirrorSidebarProps) {
        */
       className="flex w-14 shrink-0 flex-col items-center gap-1 border-l border-neutral-300 bg-[#F0F2F5] py-2"
     >
+      {/*
+        * 横竖屏切换。放在六个按键**上方**，并用一条分隔线与按键列隔开：
+        *
+        * 它改的是「设备与窗口的形状」，不向设备发按键事件 —— 混在按键列里
+        * 会让人以为它也是一个键（按下去却「什么都没发生，只是屏幕转了」）。
+        */}
+      {props.onRotate !== undefined && (
+        <>
+          <button
+            type="button"
+            title={t('mirror.rotate')}
+            aria-label={t('mirror.rotate')}
+            disabled={props.disabled === true || props.rotating === true}
+            onClick={() => { props.onRotate?.() }}
+            className={
+              'flex h-10 w-10 items-center justify-center rounded-md transition-colors ' +
+              (props.disabled === true
+                ? 'cursor-not-allowed text-neutral-400'
+                : props.rotating === true
+                  ? 'bg-neutral-300 text-neutral-900'
+                  : 'text-neutral-600 hover:bg-neutral-200 hover:text-neutral-900 active:bg-neutral-300')
+            }
+          >
+            <RotateCw className="h-4 w-4" aria-hidden="true" />
+          </button>
+          <span className="my-1 h-px w-8 shrink-0 bg-neutral-300" aria-hidden="true" />
+        </>
+      )}
       {SIDEBAR_KEYS.map((key) => {
         const Icon = ICONS[key]
         const label = t(LABELS[key])

@@ -17,6 +17,14 @@ import {
   SCRCPY_RESERVED_DISPLAY,
   windowFitSize,
   DEFAULT_SCRCPY_ARGS,
+  DEFAULT_CLIPBOARD_CTRL_SHORTCUTS,
+  DEFAULT_MIRROR_WINDOW_SCALE,
+  MIRROR_WINDOW_SCALES,
+  MIRROR_WINDOW_SCALE_RATIO,
+  isMirrorWindowScale,
+  SCRCPY_KEYBOARD_MODE,
+  SCRCPY_LEGACY_CTRL_SHORTCUT_MOD,
+  SCRCPY_SHORTCUT_MOD,
 } from '../src/shared/mirror'
 
 describe('buildScrcpyArgs', () => {
@@ -75,6 +83,106 @@ describe('buildScrcpyArgs', () => {
     expect(a).not.toEqual(b)
     expect(a).toContain('--window-title=' + SCRCPY_WINDOW_PREFIX + 'aaa')
     expect(b).toContain('--window-title=' + SCRCPY_WINDOW_PREFIX + 'bbb')
+  })
+})
+
+/*
+ * 投屏双向剪贴板：Ctrl 归谁处理。
+ *
+ * 这一组守护的是一条「静默坏掉」的线。两个方向都踩过：
+ *   - Ctrl 不在修饰键里 → scrcpy 把 Ctrl+V 原样转发，但设备上什么都没粘贴
+ *     （因为 scrcpy 的同步只发生在「它自己拦下 Ctrl+V」的那一刻）；
+ *   - Ctrl 在修饰键里（0.11.4）→ scrcpy 拦下 Ctrl+C 只发一个 COPY 键码，
+ *     而 DJI / 华为等固件忽略程序化注入的键码，Ctrl+A / Ctrl+C 全都没反应。
+ * 正确形态是：Ctrl 交给手机（修饰键只留 Alt / Super），scrcpy 仍会在转发 Ctrl+V
+ * 之前同步剪贴板，且 Ctrl+A / Ctrl+C 都是真按键。默认值必须被断言。
+ */
+describe('buildScrcpyArgs：剪贴板与 Ctrl 归属', () => {
+  it('默认修饰键里没有 Ctrl（Ctrl+A / Ctrl+C / Ctrl+V 原样发给手机）', () => {
+    const args = buildScrcpyArgs({ serial: 'ABC123', token: 't1', maxSize: DEFAULT_MAX_SIZE })
+    expect(args).toContain('--shortcut-mod=' + SCRCPY_SHORTCUT_MOD)
+    expect(SCRCPY_SHORTCUT_MOD).toBe('lalt,lsuper')
+    expect(SCRCPY_SHORTCUT_MOD).not.toContain('lctrl')
+    // Alt / Super 不能顺手丢掉：丢了一堆 scrcpy 自己的窗口快捷键就没了
+    expect(SCRCPY_SHORTCUT_MOD).toContain('lalt')
+    expect(SCRCPY_SHORTCUT_MOD).toContain('lsuper')
+  })
+
+  it('缺省 = 开，与显式传 true 完全等价（默认值只有一处定义）', () => {
+    expect(DEFAULT_CLIPBOARD_CTRL_SHORTCUTS).toBe(true)
+    const omitted = buildScrcpyArgs({ serial: 'S1', token: 't1', maxSize: DEFAULT_MAX_SIZE })
+    const explicit = buildScrcpyArgs({
+      serial: 'S1',
+      token: 't1',
+      maxSize: DEFAULT_MAX_SIZE,
+      clipboardCtrlShortcuts: true,
+    })
+    expect(omitted).toEqual(explicit)
+  })
+
+  it('显式关掉 → 退回把 Ctrl 当快捷键的旧档（含 lctrl），而不是不带该参数', () => {
+    const args = buildScrcpyArgs({
+      serial: 'ABC123',
+      token: 't1',
+      maxSize: DEFAULT_MAX_SIZE,
+      clipboardCtrlShortcuts: false,
+    })
+    expect(args).toContain('--shortcut-mod=' + SCRCPY_LEGACY_CTRL_SHORTCUT_MOD)
+    expect(SCRCPY_LEGACY_CTRL_SHORTCUT_MOD).toBe('lalt,lsuper,lctrl')
+    // 两个档位必须真的不同，否则「开关关掉」等于没关
+    expect(SCRCPY_LEGACY_CTRL_SHORTCUT_MOD).not.toBe(SCRCPY_SHORTCUT_MOD)
+    // 关掉开关不能顺带少掉别的固定参数
+    expect(args).toContain('--no-audio')
+    expect(args).toContain('--window-borderless')
+  })
+
+  it('排在内置参数之后、自定义参数之前（用户仍可用参数框覆盖它）', () => {
+    const args = buildScrcpyArgs({
+      serial: 'S1',
+      token: 't1',
+      maxSize: DEFAULT_MAX_SIZE,
+      extraArgs: ['--shortcut-mod=lsuper'],
+    })
+    const builtin = args.indexOf('--shortcut-mod=' + SCRCPY_SHORTCUT_MOD)
+    expect(builtin).toBeGreaterThan(args.indexOf('--max-size=' + String(DEFAULT_MAX_SIZE)))
+    // scrcpy 取「最后一次出现」，所以用户的覆盖值必须排在最后
+    expect(args[args.length - 1]).toBe('--shortcut-mod=lsuper')
+  })
+})
+
+/*
+ * UHID 键盘：把 PC 键盘模拟成设备上的物理 USB 键盘。
+ *
+ * sdk（默认注入）模式下，部分固件（实测 DJI RC Plus 2 / Android 11）会忽略
+ * 程序化注入的 COPY 键码 —— PC 键盘 Ctrl+A / Ctrl+C 在设备上毫无反应。
+ * UHID 让按键走真实 HID 事件路径，全选/复制由设备端应用自己完成。
+ */
+describe('buildScrcpyArgs：UHID 键盘', () => {
+  it('默认带 --keyboard=uhid', () => {
+    const args = buildScrcpyArgs({ serial: 'ABC123', token: 't1', maxSize: DEFAULT_MAX_SIZE })
+    expect(args).toContain('--keyboard=uhid')
+    expect(SCRCPY_KEYBOARD_MODE).toBe('uhid')
+  })
+
+  it('用户自定义参数里已有 --keyboard 时自动让位（避免 duplicate option 起不来）', () => {
+    const args = buildScrcpyArgs({
+      serial: 'ABC123',
+      token: 't1',
+      maxSize: DEFAULT_MAX_SIZE,
+      extraArgs: ['--keyboard=sdk'],
+    })
+    expect(args).toContain('--keyboard=sdk')
+    expect(args.filter((a) => a.startsWith('--keyboard'))).toHaveLength(1)
+  })
+
+  it('让位判定对 --keyboard= 前缀同样生效', () => {
+    const args = buildScrcpyArgs({
+      serial: 'ABC123',
+      token: 't1',
+      maxSize: DEFAULT_MAX_SIZE,
+      extraArgs: ['--keyboard=sdk', '--no-mouse-hover'],
+    })
+    expect(args.filter((a) => a.startsWith('--keyboard'))).toEqual(['--keyboard=sdk'])
   })
 })
 
@@ -234,6 +342,67 @@ describe('windowFitSize', () => {
       expect(size.width).toBeGreaterThan(0)
       expect(size.height).toBeGreaterThan(0)
     }
+  })
+})
+
+/*
+ * 「投屏窗口大小」档位（用户反馈「横屏窗口太大了」）。
+ *
+ * 三条硬要求：
+ *   1. 比例只缩画面，侧边栏与顶栏保持固定像素（小档下按钮不能小到点不准）；
+ *   2. 默认档位不当场改变老行为之外的东西 —— 它是中档 70%，横屏不再顶满整块屏；
+ *   3. 坏比例（0 / 负数 / 大于 1）按 1 处理：宁可窗口大，也不要缩成一条缝。
+ */
+describe('投屏窗口大小的档位', () => {
+  it('三个档位是 50% / 70% / 100%，默认中档', () => {
+    expect(MIRROR_WINDOW_SCALE_RATIO.small).toBe(0.5)
+    expect(MIRROR_WINDOW_SCALE_RATIO.medium).toBe(0.7)
+    expect(MIRROR_WINDOW_SCALE_RATIO.large).toBe(1)
+    expect(DEFAULT_MIRROR_WINDOW_SCALE).toBe('medium')
+    expect(MIRROR_WINDOW_SCALES).toEqual(['small', 'medium', 'large'])
+  })
+
+  it('只认三个档位（存储层的白名单要用它）', () => {
+    expect(isMirrorWindowScale('small')).toBe(true)
+    expect(isMirrorWindowScale('large')).toBe(true)
+    expect(isMirrorWindowScale('huge')).toBe(false)
+    expect(isMirrorWindowScale('Medium')).toBe(false)
+    expect(isMirrorWindowScale(undefined)).toBe(false)
+    expect(isMirrorWindowScale(0.7)).toBe(false)
+  })
+
+  it('不传比例 = 1.0，与本功能上线前的尺寸完全一致', () => {
+    expect(windowFitSize(1920, 1200, 1, 900)).toEqual(windowFitSize(1920, 1200, 1, 900, 1))
+  })
+
+  it('比例只缩画面：侧边栏与顶栏的像素不缩', () => {
+    const full = windowFitSize(1920, 1200, 1, 2000, 1)
+    const half = windowFitSize(1920, 1200, 1, 2000, 0.5)
+    expect(full.width).toBe(1920 + SIDEBAR_WIDTH)
+    expect(half.width).toBe(960 + SIDEBAR_WIDTH)
+    // 差的就是被缩掉的那一半画面，侧边栏一个像素都没少
+    expect(full.width - half.width).toBe(960)
+    expect(half.width - 960).toBe(SIDEBAR_WIDTH)
+    expect(half.height - 600).toBe(HEADER_HEIGHT)
+  })
+
+  it('中档 0.7：1920 宽的横屏画面不再顶满屏幕（用户报的那个问题）', () => {
+    const size = windowFitSize(1920, 1200, 1, 900, 0.7)
+    // 1344 + 56 = 1400，比 1920 的屏幕窄出一大截
+    expect(size.width).toBe(1400)
+    expect(size.width).toBeLessThan(1920)
+  })
+
+  it('坏比例（0 / 负数 / 大于 1）按 1 处理，不缩成一条缝也不放大', () => {
+    const full = windowFitSize(1920, 1200, 1, 2000, 1)
+    for (const bad of [0, -0.5, 2, Number.NaN]) {
+      expect(windowFitSize(1920, 1200, 1, 2000, bad), String(bad)).toEqual(full)
+    }
+  })
+
+  it('再小也不会把窗口压到放不下侧边栏', () => {
+    const size = windowFitSize(1920, 1200, 1, 2000, 0.01)
+    expect(size.width).toBeGreaterThanOrEqual(SIDEBAR_WIDTH + 120)
   })
 })
 

@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import type { SettingsData } from '@shared/settings'
+import type { MirrorWindowScale } from '@shared/mirror'
 
 /**
  * 设置状态（R2-2）。
@@ -30,6 +31,19 @@ interface SettingsState {
    * 界面因此永远不会出现「显示已改、实际没写进去」的分叉。
    */
   setScrcpyArgs: (raw: string) => Promise<boolean>
+  /**
+   * 开 / 关「Ctrl 当复制粘贴快捷键」（投屏剪贴板）；返回是否成功。
+   *
+   * 与 setScrcpyArgs 同语义：失败时把错误码落到 error、不动 data。
+   */
+  setClipboardCtrlShortcuts: (enabled: boolean) => Promise<boolean>
+  /**
+   * 写「投屏窗口大小」档位（small / medium / large）；返回是否成功。
+   *
+   * 与上面几条同语义：失败时把错误码落到 error、不动 data。
+   * 已开着的投屏窗口不会当场变形 —— 新档位在下一次算尺寸时生效。
+   */
+  setWindowScale: (scale: MirrorWindowScale) => Promise<boolean>
 }
 
 export const useSettingsStore = create<SettingsState>((set, get) => ({
@@ -82,6 +96,24 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   },
   setScrcpyArgs: async (raw) => {
     const result = await window.api.settings.setScrcpyArgs({ scrcpyArgs: raw })
+    if (!result.ok) {
+      set({ error: result.error })
+      return false
+    }
+    set({ data: result.data, error: null })
+    return true
+  },
+  setClipboardCtrlShortcuts: async (enabled) => {
+    const result = await window.api.settings.setClipboardCtrlShortcuts({ enabled })
+    if (!result.ok) {
+      set({ error: result.error })
+      return false
+    }
+    set({ data: result.data, error: null })
+    return true
+  },
+  setWindowScale: async (scale) => {
+    const result = await window.api.settings.setWindowScale({ scale })
     if (!result.ok) {
       set({ error: result.error })
       return false

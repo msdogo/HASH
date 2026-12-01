@@ -4,7 +4,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { SettingsPage } from '../src/pages/SettingsPage'
 import { FileToolbar } from '../src/components/FileToolbar'
 import { t, tf } from '../src/shared/i18n'
-import { SCRCPY_RESERVED_DISPLAY } from '../src/shared/mirror'
+import { DEFAULT_MIRROR_WINDOW_SCALE, MIRROR_WINDOW_SCALES, SCRCPY_RESERVED_DISPLAY } from '../src/shared/mirror'
 import type { SettingsData } from '../src/shared/settings'
 
 /*
@@ -30,6 +30,8 @@ const SETTINGS: SettingsData = {
   adb: { state: 'ok', source: 'bundled', path: 'C:/app/resources/platform-tools/adb.exe', version: '1.0.41' },
   scrcpyArgs: '',
   defaultScrcpyArgs: '',
+  clipboardCtrlShortcuts: true,
+  windowScale: DEFAULT_MIRROR_WINDOW_SCALE,
 }
 
 const PAGE = SettingsPage as unknown as (props: {
@@ -98,6 +100,99 @@ describe('自定义投屏参数卡片', () => {
     const reset = buttons.find((b) => b.includes(t('settings.scrcpyArgs.reset')))
     expect(reset).toBeDefined()
     expect(isDisabled(reset as string)).toBe(false)
+  })
+})
+
+/*
+ * 投屏剪贴板卡片：Ctrl 归谁处理的唯一入口。
+ *
+ * 这个开关是「行为」而不是「文本参数」：用户不需要知道 --shortcut-mod，
+ * 只需要看到一个默认勾上的框。所以这里断言的是渲染出来的控件与勾选态。
+ * 勾上 = Ctrl 交给手机（真按键）；取消 = 退回让投屏程序自己拦 Ctrl 的旧档。
+ */
+describe('投屏剪贴板卡片', () => {
+  /** 取 checkbox 自己的开标签：整页里可能还有别的 checked，不能全局匹配。 */
+  function clipboardInput(html: string): string {
+    const at = html.indexOf('data-testid="settings-clipboard-input"')
+    if (at < 0) throw new Error('找不到剪贴板开关：' + html.slice(0, 2000))
+    // 往回找这个 input 的开标签，再往后找到它的结尾（只取这一段的属性）
+    const start = html.lastIndexOf('<input', at)
+    const end = html.indexOf('>', at)
+    return html.slice(start, end + 1)
+  }
+
+  it('渲染卡片标题、勾选项与说明', () => {
+    const html = settingsHtml({ data: SETTINGS })
+    expect(html).toContain('data-testid="settings-clipboard"')
+    expect(html).toContain(t('settings.clipboard.title'))
+    expect(html).toContain(t('settings.clipboard.ctrl'))
+    expect(html).toContain(t('settings.clipboard.desc'))
+  })
+
+  it('默认开 → checkbox 是勾上的（用户不必先去打开它）', () => {
+    const html = settingsHtml({ data: { ...SETTINGS, clipboardCtrlShortcuts: true } })
+    expect(clipboardInput(html)).toContain('checked=""')
+  })
+
+  it('关掉 → 不勾选，并给出「改由投屏程序拦截 Ctrl」的提示', () => {
+    const html = settingsHtml({ data: { ...SETTINGS, clipboardCtrlShortcuts: false } })
+    expect(clipboardInput(html)).not.toContain('checked=')
+    expect(html).toContain('data-testid="settings-clipboard-off"')
+    expect(html).toContain(t('settings.clipboard.offHint'))
+  })
+
+  it('加载中时 checkbox 不可点（避免拿旧快照改出错误的值）', () => {
+    const html = settingsHtml({ data: SETTINGS, loading: true })
+    expect(isDisabled(clipboardInput(html))).toBe(true)
+  })
+})
+
+/*
+ * 投屏窗口大小卡片（用户反馈「横屏窗口太大了」）。
+ *
+ * 断言的是渲染出来的单选框与勾选态：三个档位都出现、当前档位被勾上、
+ * 加载中时不可点。具体缩多少由 windowFitSize 的单测负责（tests/mirror.test.ts）。
+ */
+describe('投屏窗口大小卡片', () => {
+  /** 取某个 radio 自己的开标签：整页里还有别的 checked，不能全局匹配。 */
+  function radioInput(html: string, scale: string): string {
+    const at = html.indexOf('data-testid="settings-window-scale-input-' + scale + '"')
+    if (at < 0) throw new Error('找不到档位 ' + scale + '：' + html.slice(0, 2000))
+    const start = html.lastIndexOf('<input', at)
+    const end = html.indexOf('>', at)
+    return html.slice(start, end + 1)
+  }
+
+  it('渲染卡片标题、三个档位与说明', () => {
+    const html = settingsHtml({ data: SETTINGS })
+    expect(html).toContain('data-testid="settings-window-scale"')
+    expect(html).toContain(t('settings.windowScale.title'))
+    expect(html).toContain(t('settings.windowScale.desc'))
+    for (const scale of MIRROR_WINDOW_SCALES) {
+      expect(html, scale).toContain(t('settings.windowScale.' + scale))
+      expect(radioInput(html, scale).length, scale).toBeGreaterThan(0)
+    }
+  })
+
+  it('当前档位被勾上，其余两档不勾（互斥）', () => {
+    const html = settingsHtml({ data: { ...SETTINGS, windowScale: 'small' } })
+    expect(radioInput(html, 'small')).toContain('checked=""')
+    expect(radioInput(html, 'medium')).not.toContain('checked=')
+    expect(radioInput(html, 'large')).not.toContain('checked=')
+  })
+
+  it('三个档位是同一组单选（name 相同，否则可以同时勾上）', () => {
+    const html = settingsHtml({ data: SETTINGS })
+    for (const scale of MIRROR_WINDOW_SCALES) {
+      expect(radioInput(html, scale), scale).toContain('name="mirror-window-scale"')
+    }
+  })
+
+  it('加载中时三个档位都不可点（避免拿旧快照改出错误的值）', () => {
+    const html = settingsHtml({ data: SETTINGS, loading: true })
+    for (const scale of MIRROR_WINDOW_SCALES) {
+      expect(isDisabled(radioInput(html, scale)), scale).toBe(true)
+    }
   })
 })
 

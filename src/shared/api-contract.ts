@@ -8,7 +8,7 @@ import type { SettingsData } from './settings'
 import type { CaptureResult, RecordStarted } from './capture'
 import type { AppDetail, AppEntry, InstallProgress } from './apps'
 import { DEVICE_KEYS } from './device-key'
-import type { MirrorEvent, MirrorSession } from './mirror'
+import type { MirrorEvent, MirrorSession, ScreenSize } from './mirror'
 
 /**
  * IPC API 契约的【单一事实源】（审查轮 1 / I3、I4）。
@@ -248,6 +248,30 @@ export const SETTINGS_SET_SCRCPY_ARGS_INPUT = z.object({
 })
 export type SettingsSetScrcpyArgsInput = z.infer<typeof SETTINGS_SET_SCRCPY_ARGS_INPUT>
 
+/**
+ * settings:set-clipboard-shortcuts 入参（投屏剪贴板开关）。
+ *
+ * 收**布尔**而不是 'true'/'false' 字符串：它不是用户手写的一行参数，而是一个二选一的行为。
+ * 传错类型时 zod 会直接拒掉（E_BAD_ARGS），而不是让 Boolean('false') === true
+ * 这种经典事故把「关掉」存成「开着」。
+ */
+export const SETTINGS_SET_CLIPBOARD_SHORTCUTS_INPUT = z.object({
+  enabled: z.boolean(),
+})
+export type SettingsSetClipboardShortcutsInput = z.infer<typeof SETTINGS_SET_CLIPBOARD_SHORTCUTS_INPUT>
+
+/**
+ * settings:set-window-scale 入参（投屏窗口大小档位）。
+ *
+ * 用 z.enum 而不是 z.string()：档位是一个封闭集合，传给它的只可能是三个值之一。
+ * 用字符串会让 "Medium" / "SMALL" 这种大小写错误静默落盘，
+ * 然后读的时候被白名单降级回默认 —— 用户点的「中」看起来没生效。
+ */
+export const SETTINGS_SET_WINDOW_SCALE_INPUT = z.object({
+  scale: z.enum(['small', 'medium', 'large']),
+})
+export type SettingsSetWindowScaleInput = z.infer<typeof SETTINGS_SET_WINDOW_SCALE_INPUT>
+
 /* ===== R9：按设备序列号记住上次停留的目录 ===== */
 
 /**
@@ -450,6 +474,17 @@ export const DEVICE_KEYEVENT_INPUT = z.object({
 
 export type DeviceKeyeventInput = z.infer<typeof DEVICE_KEYEVENT_INPUT>
 
+/**
+ * device:rotate 入参。
+ *
+ * 只有一个 serial：**转成哪个方向不归渲染层决定**。主进程先探设备当前朝向，
+ * 再锁到相反的那一个 —— 这样按钮的语义永远只是「切一下」，
+ * 既不依赖渲染层自己记状态，也不会出现「连点两次其实只转了一次」。
+ */
+export const DEVICE_ROTATE_INPUT = z.object({ serial: z.string().min(1) })
+
+export type DeviceRotateInput = z.infer<typeof DEVICE_ROTATE_INPUT>
+
 /** mirror:start 入参。 */
 export const MIRROR_START_INPUT = z.object({ serial: z.string().min(1) })
 export type MirrorStartInput = z.infer<typeof MIRROR_START_INPUT>
@@ -560,6 +595,22 @@ export interface DshApi {
      * （「已忽略：--max-size=720」），否则用户以为自己保存失败了。
      */
     setScrcpyArgs(payload: SettingsSetScrcpyArgsInput): Promise<IpcResult<SettingsData>>
+    /**
+     * 开 / 关「Ctrl 当复制粘贴快捷键」（投屏双向剪贴板的总闸门）。
+     *
+     * 对**新打开**的投屏窗口生效：快捷键修饰键是交给 scrcpy 的启动参数，
+     * 改不了已经在跑的进程（与 scrcpyArgs 同一条限制）。
+     */
+    setClipboardCtrlShortcuts(
+      payload: SettingsSetClipboardShortcutsInput,
+    ): Promise<IpcResult<SettingsData>>
+    /**
+     * 写「投屏窗口大小」档位（小 / 中 / 大 = 50% / 70% / 100%）。
+     *
+     * 对**下一次算窗口尺寸**生效：重开投屏窗口、设备转屏、或点「重置窗口大小」。
+     * 已经开着的窗口不会当场变形 —— 与 scrcpyArgs 同一条限制（尺寸在算的那一刻定死）。
+     */
+    setWindowScale(payload: SettingsSetWindowScaleInput): Promise<IpcResult<SettingsData>>
     /* ---- R9：按设备记住上次停留的目录 ---- */
     /**
      * 读某台设备上次停留的目录。
@@ -701,6 +752,13 @@ export interface DshApi {
      * 不是数字也不是命令 —— 这是把「按键」与「任意 shell」彻底分开的那条线。
      */
     pressKey(payload: DeviceKeyeventInput): Promise<IpcResult<void>>
+    /**
+     * 把设备切到另一个朝向（横⇄竖）。
+     *
+     * 返回切换后的屏幕尺寸：投屏窗口那一侧要按它重算形状，所以由主进程在
+     * 命令生效后**复探一次**再返回，而不是让渲染层猜。
+     */
+    rotate(payload: DeviceRotateInput): Promise<IpcResult<ScreenSize>>
   }
   /* ---- scrcpy 投屏（P1 第三批） ---- */
   mirror: {

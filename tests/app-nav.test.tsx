@@ -7,6 +7,7 @@ import { SettingsWindow } from '../src/components/SettingsWindow'
 import { t } from '../src/shared/i18n'
 import { PAGES, type Page } from '../src/shared/nav'
 import type { SettingsData } from '../src/shared/settings'
+import { DEFAULT_MIRROR_WINDOW_SCALE } from '../src/shared/mirror'
 
 /*
  * 渲染期的页面路由门禁。
@@ -28,6 +29,8 @@ const SETTINGS: SettingsData = {
   adb: { state: 'ok', source: 'bundled', path: 'C:/app/platform-tools/adb.exe', version: '1.0.41' },
   scrcpyArgs: '',
   defaultScrcpyArgs: '',
+  clipboardCtrlShortcuts: true,
+  windowScale: DEFAULT_MIRROR_WINDOW_SCALE,
 }
 
 /** 各页的「只可能在这一页出现」的标记（由实测渲染输出确定，不是猜的）。 */

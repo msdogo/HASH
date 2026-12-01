@@ -102,6 +102,116 @@ describe('自定义 scrcpy 参数：持久化与坏值降级', () => {
     expect(store.setScrcpyArgs('  --show-touches  ')).toBe('--show-touches')
     expect(open().getScrcpyArgs()).toBe('--show-touches')
   })
+})
+
+/*
+ * 投屏窗口大小档位（用户反馈「横屏窗口太大了」）。
+ *
+ * 与剪贴板开关同一套硬要求：真文件、真重建。
+ * 另外多一条这里独有的：**白名单降级** —— 设置文件是用户可编辑的，
+ * 手改成 "huge" 这种「是字符串但不认识的档位」必须退回默认值，
+ * 否则设置页会渲染出三个选项全不勾的单选框。
+ */
+describe('投屏窗口大小：持久化与坏值降级', () => {
+  it('首次启动读到中档（默认 70%，横屏不再顶满屏幕）', () => {
+    expect(open().getWindowScale()).toBe('medium')
+  })
+
+  it('写 large → 重建 store → 读回 large（值真的落盘了）', () => {
+    const store = open()
+    expect(store.setWindowScale('large')).toBe('large')
+    const parsed: unknown = JSON.parse(readRaw())
+    expect(parsed).toMatchObject({ windowScale: 'large' })
+    expect(open().getWindowScale()).toBe('large')
+  })
+
+  it('三档之间来回切（不是一次性的下沉）', () => {
+    const store = open()
+    store.setWindowScale('small')
+    expect(open().getWindowScale()).toBe('small')
+    store.setWindowScale('large')
+    expect(open().getWindowScale()).toBe('large')
+    store.setWindowScale('medium')
+    expect(open().getWindowScale()).toBe('medium')
+  })
+
+  it('不认识的档位（"huge"）降级成默认中档，不抛错', () => {
+    writeRaw(JSON.stringify({ windowScale: 'huge' }))
+    expect(open().getWindowScale()).toBe('medium')
+  })
+
+  it('大小写写错（"Medium"）也降级 —— 档位是封闭集合，不做模糊匹配', () => {
+    writeRaw(JSON.stringify({ windowScale: 'Medium' }))
+    expect(open().getWindowScale()).toBe('medium')
+  })
+
+  it('类型不对（数字 / null）降级成默认，不抛错', () => {
+    for (const bad of [0.7, null, true, []]) {
+      writeRaw(JSON.stringify({ windowScale: bad }))
+      expect(open().getWindowScale(), String(bad)).toBe('medium')
+    }
+  })
+
+  it('坏值只告警一次（刷屏会盖住真正的错误）', () => {
+    writeRaw(JSON.stringify({ windowScale: 'huge' }))
+    warnings.length = 0
+    const store = open()
+    store.getWindowScale()
+    store.getWindowScale()
+    store.getWindowScale()
+    expect(warnings.filter((w) => w.includes('投屏窗口大小'))).toHaveLength(1)
+  })
+
+  it('与剪贴板开关、投屏参数互不影响（三组键写在同一个文件里）', () => {
+    const store = open()
+    store.setWindowScale('small')
+    store.setClipboardCtrlShortcuts(false)
+    store.setScrcpyArgs('--turn-screen-off')
+    const reloaded = open()
+    expect(reloaded.getWindowScale()).toBe('small')
+    expect(reloaded.getClipboardCtrlShortcuts()).toBe(false)
+    expect(reloaded.getScrcpyArgs()).toBe('--turn-screen-off')
+  })
+})
+
+/*
+ * 剪贴板开关的持久化。
+ *
+ * 与上面同一套硬要求：真文件、真重建。「没设过 → 开」与「显式存了 false → 关」
+ * 必须能区分开，否则用户关掉它、下次启动又被默认值顶回开，等于开关不生效。
+ */
+describe('投屏剪贴板开关：持久化与坏值降级', () => {
+  it('首次启动读到 true（默认就处在 Ctrl+C / Ctrl+V 能用的状态）', () => {
+    expect(open().getClipboardCtrlShortcuts()).toBe(true)
+  })
+
+  it('写 false → 重建 store → 读回 false（值真的落盘了）', () => {
+    const store = open()
+    expect(store.setClipboardCtrlShortcuts(false)).toBe(false)
+    const parsed: unknown = JSON.parse(readRaw())
+    expect(parsed).toMatchObject({ clipboardCtrlShortcuts: false })
+    expect(open().getClipboardCtrlShortcuts()).toBe(false)
+  })
+
+  it('关掉之后能再打开（不是一次性的下沉）', () => {
+    const store = open()
+    store.setClipboardCtrlShortcuts(false)
+    expect(store.setClipboardCtrlShortcuts(true)).toBe(true)
+    expect(open().getClipboardCtrlShortcuts()).toBe(true)
+  })
+
+  it('坏值（字符串）降级成默认 true，不抛错', () => {
+    writeRaw(JSON.stringify({ clipboardCtrlShortcuts: 'yes' }))
+    expect(open().getClipboardCtrlShortcuts()).toBe(true)
+  })
+
+  it('与自定义投屏参数互不影响（两组键写在同一个文件里）', () => {
+    const store = open()
+    store.setScrcpyArgs('--turn-screen-off')
+    store.setClipboardCtrlShortcuts(false)
+    expect(open().getScrcpyArgs()).toBe('--turn-screen-off')
+    expect(open().getClipboardCtrlShortcuts()).toBe(false)
+  })
 
   it('空串合法：显式清空后读到空串（不会回退到默认参数）', () => {
     const store = open()
@@ -476,6 +586,178 @@ describe('R9 设备目录记忆：坏值与拒绝写入（不抛、不降级成�
     const store = open()
     expect(store.getDeviceCwd('SERIAL-A')).toBeUndefined()
     expect(warnings).toEqual([])
+  })
+})
+
+/*
+ * 投屏窗口尺寸记忆（用户需求：记住上次手拉的横/竖窗口宽高）。
+ *
+ * ===== 这一组用例在守什么 =====
+ * 记忆键是「设备 × 朝向」，两条硬要求：
+ *   1. 两个朝向必须**互不覆盖** —— 只记一个尺寸的话，用户转一次屏就把另一个朝向的形状冲掉了；
+ *   2. 记忆落在用户可手改的 settings.json 里，所以坏值（0 / 负 / NaN / 字符串 / 缺字段）
+ *      必须降级成「没记过」，让调用方回退到自动算式 —— 拿坏值去 setContentSize 会算出 0×0 窗口。
+ */
+describe('投屏窗口尺寸记忆：按设备 × 朝向持久化', () => {
+  it('首次读任意设备任意朝向都是 null（没记过不是坏值，不产生告警）', () => {
+    const store = open()
+    expect(store.getMirrorSize('SERIAL-A', 'landscape')).toBeNull()
+    expect(store.getMirrorSize('SERIAL-A', 'portrait')).toBeNull()
+    expect(warnings).toEqual([])
+  })
+
+  it('写 → 重建 store → 读回同尺寸（真的落盘了）', () => {
+    const store = open()
+    store.setMirrorSize('SERIAL-A', 'landscape', { width: 1200, height: 800 })
+    const parsed: unknown = JSON.parse(readRaw())
+    expect(parsed).toMatchObject({
+      mirrorSizes: { 'SERIAL-A|landscape': { width: 1200, height: 800 } },
+    })
+    expect(open().getMirrorSize('SERIAL-A', 'landscape')).toEqual({ width: 1200, height: 800 })
+  })
+
+  it('横竖两个朝向互不覆盖（这是整个需求的核心）', () => {
+    const store = open()
+    store.setMirrorSize('SERIAL-A', 'landscape', { width: 1200, height: 800 })
+    store.setMirrorSize('SERIAL-A', 'portrait', { width: 460, height: 908 })
+
+    const reloaded = open()
+    expect(reloaded.getMirrorSize('SERIAL-A', 'landscape')).toEqual({ width: 1200, height: 800 })
+    expect(reloaded.getMirrorSize('SERIAL-A', 'portrait')).toEqual({ width: 460, height: 908 })
+  })
+
+  it('两台设备互不覆盖', () => {
+    const store = open()
+    store.setMirrorSize('SERIAL-A', 'landscape', { width: 1200, height: 800 })
+    store.setMirrorSize('SERIAL-B', 'landscape', { width: 1000, height: 700 })
+
+    const reloaded = open()
+    expect(reloaded.getMirrorSize('SERIAL-A', 'landscape')).toEqual({ width: 1200, height: 800 })
+    expect(reloaded.getMirrorSize('SERIAL-B', 'landscape')).toEqual({ width: 1000, height: 700 })
+  })
+
+  it('斜杠不会混淆 key（serial|orientation 用 | 分隔，设备序列号里不会有它）', () => {
+    const store = open()
+    store.setMirrorSize('A|landscape', 'portrait', { width: 300, height: 400 })
+    // 键变成 'A|landscape|portrait'，与 'A' 的两种朝向都不冲突
+    expect(open().getMirrorSize('A', 'landscape')).toBeNull()
+    expect(open().getMirrorSize('A', 'portrait')).toBeNull()
+    expect(open().getMirrorSize('A|landscape', 'portrait')).toEqual({ width: 300, height: 400 })
+  })
+
+  it('读回的尺寸取整（setContentSize 收整数，小数会让每次开窗尺寸都在抖）', () => {
+    const store = open()
+    store.setMirrorSize('SERIAL-A', 'landscape', { width: 1200.4, height: 800.6 })
+    expect(open().getMirrorSize('SERIAL-A', 'landscape')).toEqual({ width: 1200, height: 801 })
+  })
+
+  it('坏值（0 / 负 / NaN / 字符串 / 缺字段）降级成 null，不抛错', () => {
+    const bads: unknown[] = [
+      { width: 0, height: 800 },
+      { width: -10, height: 800 },
+      { width: Number.NaN, height: 800 },
+      { width: '1200', height: '800' },
+      { height: 800 },
+      { width: 1200 },
+      {},
+      null,
+      123,
+      'big',
+      [],
+    ]
+    for (const bad of bads) {
+      writeRaw(JSON.stringify({ mirrorSizes: { 'SERIAL-A|landscape': bad } }))
+      const store = open()
+      expect(store.getMirrorSize('SERIAL-A', 'landscape'), JSON.stringify(bad)).toBeNull()
+    }
+  })
+
+  it('整个 mirrorSizes 不是对象（数组 / 数字）→ 当作没有记忆，不抛错', () => {
+    for (const bad of [[], 42, 'x', null]) {
+      writeRaw(JSON.stringify({ mirrorSizes: bad }))
+      expect(open().getMirrorSize('SERIAL-A', 'landscape'), JSON.stringify(bad)).toBeNull()
+    }
+  })
+
+  it('坏值只告警一次（刷屏会盖住真正的错误）', () => {
+    writeRaw(JSON.stringify({ mirrorSizes: { 'SERIAL-A|landscape': { width: 0, height: 0 } } }))
+    warnings.length = 0
+    const store = open()
+    store.getMirrorSize('SERIAL-A', 'landscape')
+    store.getMirrorSize('SERIAL-A', 'landscape')
+    store.getMirrorSize('SERIAL-A', 'landscape')
+    expect(warnings.filter((w) => w.includes('窗口尺寸记忆'))).toHaveLength(1)
+  })
+
+  it('写入非法尺寸被拒绝（0 / 负 / NaN），已有记忆保持不变', () => {
+    const store = open()
+    store.setMirrorSize('SERIAL-A', 'landscape', { width: 1200, height: 800 })
+    store.setMirrorSize('SERIAL-A', 'landscape', { width: 0, height: 800 })
+    store.setMirrorSize('SERIAL-A', 'landscape', { width: -1, height: 800 })
+    store.setMirrorSize('SERIAL-A', 'landscape', { width: Number.NaN, height: 800 })
+
+    expect(open().getMirrorSize('SERIAL-A', 'landscape')).toEqual({ width: 1200, height: 800 })
+  })
+
+  it('空 serial → 拒绝写入，连存储文件都不产生（与 deviceCwds 同一条口径）', () => {
+    const store = open()
+    store.setMirrorSize('', 'landscape', { width: 1200, height: 800 })
+    store.setMirrorSize('   ', 'landscape', { width: 1200, height: 800 })
+    expect(existsSync(path.join(storeDir, SETTINGS_FILE_NAME + '.json'))).toBe(false)
+    expect(store.getMirrorSize('', 'landscape')).toBeNull()
+
+    store.setMirrorSize('SERIAL-A', 'landscape', { width: 1200, height: 800 })
+    expect(open().getMirrorSize('SERIAL-A', 'landscape')).toEqual({ width: 1200, height: 800 })
+  })
+
+  it('clearMirrorSize 指定朝向只清那个朝向（另一个朝向保留）', () => {
+    const store = open()
+    store.setMirrorSize('SERIAL-A', 'landscape', { width: 1200, height: 800 })
+    store.setMirrorSize('SERIAL-A', 'portrait', { width: 460, height: 908 })
+
+    store.clearMirrorSize('SERIAL-A', 'portrait')
+
+    const reloaded = open()
+    expect(reloaded.getMirrorSize('SERIAL-A', 'portrait')).toBeNull()
+    expect(reloaded.getMirrorSize('SERIAL-A', 'landscape')).toEqual({ width: 1200, height: 800 })
+  })
+
+  it('clearMirrorSize 省略朝向 → 两个朝向一起忘掉，但不动别的设备', () => {
+    const store = open()
+    store.setMirrorSize('SERIAL-A', 'landscape', { width: 1200, height: 800 })
+    store.setMirrorSize('SERIAL-A', 'portrait', { width: 460, height: 908 })
+    store.setMirrorSize('SERIAL-B', 'landscape', { width: 1000, height: 700 })
+
+    // 「重置窗口大小」走这条：他点重置的意思通常是「别记着我调过的」
+    store.clearMirrorSize('SERIAL-A')
+
+    const reloaded = open()
+    expect(reloaded.getMirrorSize('SERIAL-A', 'landscape')).toBeNull()
+    expect(reloaded.getMirrorSize('SERIAL-A', 'portrait')).toBeNull()
+    expect(reloaded.getMirrorSize('SERIAL-B', 'landscape')).toEqual({ width: 1000, height: 700 })
+  })
+
+  it('clear 没有命中时不写盘（避免每次关窗都重写整张表）', () => {
+    const store = open()
+    store.setMirrorSize('SERIAL-A', 'landscape', { width: 1200, height: 800 })
+    const before = readRaw()
+    store.clearMirrorSize('SERIAL-NOBODY')
+    store.clearMirrorSize('SERIAL-A', 'portrait')
+    expect(readRaw()).toBe(before)
+  })
+
+  it('与其它设置项互不干扰（同一个文件里各写各的）', () => {
+    const store = open()
+    store.setMirrorSize('SERIAL-A', 'landscape', { width: 1200, height: 800 })
+    store.setWindowScale('small')
+    store.setClipboardCtrlShortcuts(false)
+    store.setScrcpyArgs('--turn-screen-off')
+
+    const reloaded = open()
+    expect(reloaded.getMirrorSize('SERIAL-A', 'landscape')).toEqual({ width: 1200, height: 800 })
+    expect(reloaded.getWindowScale()).toBe('small')
+    expect(reloaded.getClipboardCtrlShortcuts()).toBe(false)
+    expect(reloaded.getScrcpyArgs()).toBe('--turn-screen-off')
   })
 })
 

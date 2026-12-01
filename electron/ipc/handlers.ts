@@ -7,6 +7,7 @@ import {
   CAPTURE_RECORD_STOP_INPUT,
   CAPTURE_SCREENSHOT_INPUT,
   DEVICE_KEYEVENT_INPUT,
+  DEVICE_ROTATE_INPUT,
   MIRROR_START_INPUT,
   MIRROR_STOP_INPUT,
   APPS_DETAIL_INPUT,
@@ -25,11 +26,13 @@ import {
   LOCAL_PICK_ROOT_INPUT,
   SETTINGS_GET_DEVICE_CWD_INPUT,
   SETTINGS_GET_INPUT,
+  SETTINGS_SET_CLIPBOARD_SHORTCUTS_INPUT,
   SETTINGS_PICK_DOWNLOAD_DIR_INPUT,
   SETTINGS_RESET_DOWNLOAD_DIR_INPUT,
   SETTINGS_SET_DEVICE_CWD_INPUT,
   SETTINGS_SET_DOWNLOAD_DIR_INPUT,
   SETTINGS_SET_SCRCPY_ARGS_INPUT,
+  SETTINGS_SET_WINDOW_SCALE_INPUT,
   TRANSFER_CLEAR_INPUT,
   TRANSFER_ENQUEUE_INPUT,
   TRANSFER_ID_INPUT,
@@ -38,8 +41,9 @@ import type { BatchRunData } from '../../src/shared/batch'
 import type { CaptureResult, RecordStarted } from '../../src/shared/capture'
 import type { AppDetail, AppEntry, InstallProgress } from '../../src/shared/apps'
 import type { DeviceKey } from '../../src/shared/device-key'
-import type { MirrorEvent, MirrorSession } from '../../src/shared/mirror'
+import type { MirrorEvent, MirrorSession, MirrorWindowScale, ScreenSize } from '../../src/shared/mirror'
 import type { KeyController } from '../device/keys'
+import type { RotationController } from '../device/rotate'
 import type { MirrorController } from '../mirror/service'
 import { toSettingsAdb, type SettingsData } from '../../src/shared/settings'
 import type { FsOpData, FsRemoveFactsData, LocalFileStat, LocalListData } from '../../src/shared/file-ops'
@@ -117,6 +121,8 @@ export interface HandlerDeps {
   apps: AppsController
   /** 设备按键（投屏侧边栏的六个按钮）。 */
   keys: KeyController
+  /** 横竖屏切换（投屏侧边栏顶部的按钮）。 */
+  rotate: RotationController
   /** scrcpy 投屏（P1 第三批）。 */
   mirror: MirrorController
   /**
@@ -296,6 +302,23 @@ export interface SettingsController {
   setScrcpyArgs(raw: string): string
   /** 恢复默认参数；返回实际写入的值。 */
   resetScrcpyArgs(): string
+  /**
+   * 「Ctrl 当复制粘贴快捷键」开关（投屏双向剪贴板）。
+   *
+   * 坏值已在存储层降级，所以拿到的一定是布尔 —— IPC 层不用再判类型。
+   */
+  getClipboardCtrlShortcuts(): boolean
+  /** 写开关；返回实际写入的值。 */
+  setClipboardCtrlShortcuts(enabled: boolean): boolean
+  /**
+   * 「投屏窗口大小」档位（small / medium / large）。
+   *
+   * 坏值已在存储层白名单降级，所以拿到的一定是三个合法档位之一 ——
+   * IPC 层不用再判一次。
+   */
+  getWindowScale(): MirrorWindowScale
+  /** 写档位；返回实际写入的值。 */
+  setWindowScale(scale: MirrorWindowScale): MirrorWindowScale
 }
 
 /** 本地目录访问的最小面（electron/fs/local 的 LocalFs 满足它）。 */
@@ -635,6 +658,8 @@ export function registerHandlers(deps: HandlerDeps, ipc: IpcMainLike): void {
     adb: toSettingsAdb(deps.adbState()),
     scrcpyArgs: deps.settings.getScrcpyArgs(),
     defaultScrcpyArgs: deps.settings.getDefaultScrcpyArgs(),
+    clipboardCtrlShortcuts: deps.settings.getClipboardCtrlShortcuts(),
+    windowScale: deps.settings.getWindowScale(),
   })
 
   handle(CH.SETTINGS_GET, (_event, payload): IpcResult<SettingsData> => {
@@ -689,6 +714,24 @@ export function registerHandlers(deps: HandlerDeps, ipc: IpcMainLike): void {
   })
 
   /**
+   * 开 / 关「Ctrl 当复制粘贴快捷键」（投屏剪贴板）。
+   *
+   * 与上面两个写通道同构：写成功才回整份快照，失败时一个字节都不写。
+   * 这里**不**校验「scrcpy 是否支持 --shortcut-mod」——那是启动投屏时的事
+   * （见 electron/mirror/service.ts），设置页只负责把这个意图存下来。
+   */
+  handle(CH.SETTINGS_SET_CLIPBOARD_SHORTCUTS, (_event, payload): IpcResult<SettingsData> => {
+    const parsed = preflight<{ enabled: boolean }>(payload, SETTINGS_SET_CLIPBOARD_SHORTCUTS_INPUT)
+    if (!parsed.ok) return fail(parsed.error)
+    try {
+      deps.settings.setClipboardCtrlShortcuts(parsed.data.enabled)
+      return { ok: true, data: settingsSnapshot() }
+    } catch (err) {
+      return fail(toErrorCode(err))
+    }
+  })
+
+  /**
    * 挑一个目录作为默认下载路径。
    *
    * 取消返回空串（不是错误）—— 与 local:pick-root / transfer:pick-files 同一约定。
@@ -696,6 +739,25 @@ export function registerHandlers(deps: HandlerDeps, ipc: IpcMainLike): void {
    * 两件事分开的理由：用户可能在选择框里选完又反悔（改主意不点保存），
    * 而「弹框」不应该等于「已写入」。
    */
+  /**
+   * 写「投屏窗口大小」档位。
+   *
+   * 与上面三条写通道同构：写成功才回整份快照，失败时一个字节都不写。
+   * 这里**不**去通知已经开着的投屏窗口改尺寸 —— 尺寸是在「算的那一刻」定死的，
+   * 下一次算（重开 / 转屏 / 重置窗口大小）自然按新档位来。
+   * 强行让运行中的窗口当场缩小，等于在用户没有操作的情况下动他的窗口。
+   */
+  handle(CH.SETTINGS_SET_WINDOW_SCALE, (_event, payload): IpcResult<SettingsData> => {
+    const parsed = preflight<{ scale: MirrorWindowScale }>(payload, SETTINGS_SET_WINDOW_SCALE_INPUT)
+    if (!parsed.ok) return fail(parsed.error)
+    try {
+      deps.settings.setWindowScale(parsed.data.scale)
+      return { ok: true, data: settingsSnapshot() }
+    } catch (err) {
+      return fail(toErrorCode(err))
+    }
+  })
+
   handle(CH.SETTINGS_PICK_DOWNLOAD_DIR, async (_event, payload): Promise<IpcResult<string>> => {
     const parsed = preflight<unknown>(payload, SETTINGS_PICK_DOWNLOAD_DIR_INPUT)
     if (!parsed.ok) return fail(parsed.error)
@@ -1174,6 +1236,22 @@ export function registerHandlers(deps: HandlerDeps, ipc: IpcMainLike): void {
     try {
       await deps.keys.press(parsed.data.serial, parsed.data.key)
       return { ok: true, data: undefined }
+    } catch (err) {
+      return fail(toErrorCode(err))
+    }
+  })
+
+  /*
+   * 横竖屏切换：与按键一样走 capturePreflight（形状校验 + 会话检查）。
+   *
+   * 会话检查在这里是**必须**的：设备已拔掉时再锁一次方向毫无意义，
+   * 而 E_NO_SERIAL / E_DEVICE_OFFLINE 的文案能直接告诉用户原因。
+   */
+  handle(CH.DEVICE_ROTATE, async (_event, payload): Promise<IpcResult<ScreenSize>> => {
+    const parsed = capturePreflight<{ serial: string }>(payload, DEVICE_ROTATE_INPUT)
+    if (!parsed.ok) return fail(parsed.error)
+    try {
+      return { ok: true, data: await deps.rotate.rotate(parsed.data.serial) }
     } catch (err) {
       return fail(toErrorCode(err))
     }

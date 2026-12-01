@@ -7,7 +7,12 @@ import {
   E_NO_SERIAL,
   E_SCRCPY_NOT_FOUND,
 } from '../src/shared/errors'
-import { DEFAULT_SCREEN, SCRCPY_WINDOW_PREFIX, type ScreenSize } from '../src/shared/mirror'
+import {
+  DEFAULT_SCREEN,
+  SCRCPY_SHORTCUT_MOD,
+  SCRCPY_WINDOW_PREFIX,
+  type ScreenSize,
+} from '../src/shared/mirror'
 
 /** 假 spawn：记录入参，能手动触发退出。 */
 function fakeSpawn() {
@@ -52,6 +57,7 @@ function makeService(opts: {
   now?: number
   probeScreen?: (serial: string, adbPath: string) => Promise<ScreenSize>
   getExtraArgs?: () => string
+  getClipboardCtrlShortcuts?: () => boolean
 }) {
   const sp = fakeSpawn()
   const events: unknown[] = opts.events ?? []
@@ -64,6 +70,9 @@ function makeService(opts: {
     now: () => opts.now ?? 1_700_000_000_000,
     ...(opts.probeScreen === undefined ? {} : { probeScreen: opts.probeScreen }),
     ...(opts.getExtraArgs === undefined ? {} : { getExtraArgs: opts.getExtraArgs }),
+    ...(opts.getClipboardCtrlShortcuts === undefined
+      ? {}
+      : { getClipboardCtrlShortcuts: opts.getClipboardCtrlShortcuts }),
   })
   return { svc, sp, events }
 }
@@ -133,7 +142,39 @@ describe('mirror service', () => {
       '-s', 'S1', '--window-borderless', '--window-title=' + SCRCPY_WINDOW_PREFIX + 'S1-1700000000000',
       // 窗口先建在屏幕外，嵌入时才 MoveWindow 拽进客户区（避免先看到一张浮窗）
       '--window-x=-32000', '--window-y=-32000', '--no-audio', '--max-size=1920',
+      // 剪贴板：未注入开关时默认**开**（否则 Ctrl+V 在投屏窗口里什么都不做）
+      '--shortcut-mod=' + SCRCPY_SHORTCUT_MOD,
+      // 键盘：默认 UHID（物理键盘模拟，设备固件忽略注入 COPY 键码时的解法）
+      '--keyboard=uhid',
     ])
+  })
+
+  it('剪贴板开关开着（默认）→ 修饰键不含 Ctrl（交给手机）', async () => {
+    const { svc, sp } = makeService({})
+    await svc.start('S1')
+    const args = sp.calls[0].args
+    expect(args).toContain('--shortcut-mod=lalt,lsuper')
+    expect(args).not.toContain('--shortcut-mod=lalt,lsuper,lctrl')
+  })
+
+  it('剪贴板开关关掉 → 退回含 lctrl 的旧档（让 scrcpy 拦下 Ctrl）', async () => {
+    const { svc, sp } = makeService({ getClipboardCtrlShortcuts: () => false })
+    await svc.start('S1')
+    const args = sp.calls[0].args
+    expect(args).toContain('--shortcut-mod=lalt,lsuper,lctrl')
+    // 其它固定参数一个都不能少
+    expect(args).toEqual(expect.arrayContaining(['--no-audio', '--max-size=1920']))
+  })
+
+  it('剪贴板开关每次 start 现取（用户改完设置立刻点投屏能生效）', async () => {
+    let enabled = true
+    const { svc, sp } = makeService({ getClipboardCtrlShortcuts: () => enabled })
+    await svc.start('S1')
+    expect(sp.calls[0].args).toContain('--shortcut-mod=lalt,lsuper')
+    await svc.stop('S1')
+    enabled = false
+    await svc.start('S1')
+    expect(sp.calls[1].args).toContain('--shortcut-mod=lalt,lsuper,lctrl')
   })
 
   it('自定义参数每次 start 现取（用户改完设置立刻点投屏能生效）', async () => {

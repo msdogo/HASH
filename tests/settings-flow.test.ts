@@ -7,6 +7,7 @@ import { makeDownloadHandler } from '../src/shared/download-flow'
 import { DragOutService } from '../electron/drag/service'
 import type { TransferTask } from '../src/shared/transfer'
 import type { SettingsData } from '../src/shared/settings'
+import { DEFAULT_MIRROR_WINDOW_SCALE } from '../src/shared/mirror'
 
 /*
  * R2-2：**下载目标的优先级**（用户裁决的核心诉求）。
@@ -40,6 +41,8 @@ function settingsWith(over: Partial<SettingsData> = {}): SettingsData {
     adb: { state: 'ok', source: 'path', path: 'C:/adb.exe', version: '1.0.41' },
     scrcpyArgs: '',
     defaultScrcpyArgs: '',
+    clipboardCtrlShortcuts: true,
+    windowScale: DEFAULT_MIRROR_WINDOW_SCALE,
     ...over,
   }
 }

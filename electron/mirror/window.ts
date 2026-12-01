@@ -2,18 +2,33 @@ import { BrowserWindow, screen } from 'electron'
 import type { MirrorSession } from '../../src/shared/mirror'
 import {
   DEFAULT_MAX_SIZE,
+  DEFAULT_WINDOW_MAX_HEIGHT,
+  MIRROR_WINDOW_SCALE_RATIO,
   SCRCPY_WINDOW_PREFIX,
   availableRect,
+  clampToWorkArea,
+  clampWindowPosition,
+  easeOutCubic,
   fitRect,
+  lerpRect,
   needsRaise,
+  sameOrientation,
+  MIRROR_SIZE_MEMORY_DEBOUNCE_MS,
+  orientationOf,
+  sameRect,
   videoSizeFor,
   windowFitSize,
+  type MirrorOrientation,
+  type MirrorWindowScale,
+  type MirrorWindowSize,
   type Rect,
+  type ScreenSize,
 } from '../../src/shared/mirror'
 import {
   clearHostTopmost,
   embedWindow,
   findWindowByTitle,
+  focusEmbedded,
   isEmbeddedOnTop,
   raiseEmbedded,
   resizeEmbedded,
@@ -46,6 +61,46 @@ export interface MirrorWindowManagerDeps {
   onClosed: (serial: string) => void
   /** 嵌入失败（原生窗口没出现 / SetParent 不成立）时的上报。 */
   onEmbedFailed: (serial: string, reason: string) => void
+  /**
+   * 探设备当前屏幕尺寸（转屏跟随用）。
+   *
+   * 注入而不是在这里 import adb：窗口管理器要能在不碰 Electron/adb 的地方被理解，
+   * 而「怎么问设备」已经有现成的探测实现（electron/mirror/orientation.ts）。
+   * 失败/超时由实现自己回退成默认值，这里不做异常分支。
+   */
+  screenOf: (serial: string) => Promise<ScreenSize>
+  /**
+   * 当前的「投屏窗口大小」档位（设置页三选一，默认 medium）。
+   *
+   * 注入而不是在这里读设置：窗口管理器要能在不碰 Electron 设置文件的地方被理解，
+   * 与 screenOf 同一条理由。**每次算尺寸时现取**，所以用户改完设置之后
+   * 下一次重开窗口 / 转屏 / 重置窗口大小就会用新档位。
+   *
+   * 省略时按大档（1.0）算 —— 那是这个功能存在之前的行为，
+   * 省略只可能出现在测试里，不该让测试意外看到被缩小的窗口。
+   */
+  getWindowScale?: () => MirrorWindowScale
+  /**
+   * 读「用户上次在这个朝向下手拉过的窗口尺寸」（DIP，内容区）。
+   *
+   * 返回值优先于自动算式与「投屏窗口大小」档位 —— 手拉的比档位更具体，
+   * 用户拖到 1200 宽之后被档位改回 700 宽会被当成"没记住"。
+   * 没记过 / 记的值坏了都返回 null，走原来的自动算式。
+   */
+  getMirrorSize?: (serial: string, orientation: MirrorOrientation) => MirrorWindowSize | null
+  /** 记住一次用户手拉的尺寸（调用方已做去抖，这里只负责落盘）。 */
+  setMirrorSize?: (
+    serial: string,
+    orientation: MirrorOrientation,
+    size: MirrorWindowSize,
+  ) => void
+  /**
+   * 忘掉记忆（「重置窗口大小」用）。
+   *
+   * 省略 orientation = 两个朝向一起忘掉：只清当前朝向的话，用户重置完
+   * 转一次屏又变回他手拉的大窗口，重置像没生效。
+   */
+  clearMirrorSize?: (serial: string, orientation?: MirrorOrientation) => void
 }
 
 interface Entry {
@@ -53,7 +108,10 @@ interface Entry {
   session: MirrorSession
   embedded: EmbeddedWindow | null
   /**
-   * 投屏成功那一刻的内容区尺寸（DIP），「重置窗口大小」恢复的就是它。
+   * **自动算式**算出的内容区尺寸（DIP），「重置窗口大小」恢复的就是它。
+   *
+   * 刻意不存「开窗这一刻的实际尺寸」：开窗若用了记忆值，两者相等，
+   * 重置就会把窗口设回同一个记忆尺寸（0.11.18 的缺陷）。无记忆时两者等价。
    *
    * open() 里在窗口第一次显示之前记录；嵌入还没走完就被重置时仍为 null
    * （此时 resetSize 回退到旧算式）。
@@ -84,6 +142,53 @@ export interface MirrorWindowManager {
 
 export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): MirrorWindowManager {
   const entries = new Map<string, Entry>()
+
+  /**
+   * 当前「投屏窗口大小」档位对应的画面比例。
+   *
+   * 现取而不是建管理器时读一次：设置是用户随时可改的，
+   * 缓存下来就会出现「改完设置得重启应用才生效」。
+   * 没注入（只有测试会这样）→ 1.0，即这个功能存在之前的行为。
+   */
+  const windowRatio = (): number => {
+    const scale = deps.getWindowScale?.() ?? 'large'
+    return MIRROR_WINDOW_SCALE_RATIO[scale] ?? 1
+  }
+
+  /**
+   * 到这个时刻之前发生的 resize 一律**不当作**用户手拉。
+   *
+   * 为什么不能用布尔标志：Electron 的 setContentSize / setBounds 在 Windows 上
+   * 触发 'resize' 是**异步**的，调用返回时标志已经复位，程序性改变会被误记成
+   * 用户意图 —— 于是「投屏窗口大小」档位从此被记忆覆盖，用户改档位也没反应。
+   * 用时间窗兜住"调用之后若干毫秒内的事件"，才与真实时序对齐。
+   *
+   * 700ms 覆盖：setContentSize 往返（实测 <50ms）+ 180ms 转屏补间 + settle 收尾。
+   */
+  let programmaticSizeUntil = 0
+  const PROGRAMMATIC_SIZE_GUARD_MS = 700
+  const markProgrammaticSize = (): void => {
+    programmaticSizeUntil = Date.now() + PROGRAMMATIC_SIZE_GUARD_MS
+  }
+
+  /**
+   * 读记忆并按当前屏幕可用区域夹一次（用户可能把窗口拖到别的显示器上，
+   * 换屏之后旧尺寸会超出新屏）。
+   */
+  const rememberedContentSize = (
+    serial: string,
+    win: BrowserWindow,
+    currentScreen: ScreenSize,
+  ): MirrorWindowSize | null => {
+    const size = deps.getMirrorSize?.(serial, orientationOf(currentScreen)) ?? null
+    if (size === null) return null
+    const clamped = clampToWorkArea(
+      size,
+      screen.getDisplayMatching(win.getBounds()).workAreaSize,
+      measuredFrame(win),
+    )
+    return { width: clamped.width, height: clamped.height }
+  }
 
   const disposeEntry = (serial: string): void => {
     const entry = entries.get(serial)
@@ -122,11 +227,27 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
        * 后面那次 setContentSize 只是校正，不再有可见跳变。
        */
       const initialVideo = videoSizeFor(session.screen, DEFAULT_MAX_SIZE)
-      const initialSize = windowFitSize(
+      const autoInitialSize = windowFitSize(
         initialVideo.width,
         initialVideo.height,
         screen.getPrimaryDisplay().scaleFactor,
+        DEFAULT_WINDOW_MAX_HEIGHT,
+        windowRatio(),
       )
+      /*
+       * 有记忆就用记忆 —— 但**没法在 new BrowserWindow 之前夹屏**，因为那时还没有
+       * 窗口可以问「你在哪个显示器上」。所以这里只做粗略兜底（主屏可用区域），
+       * 精确夹屏留给窗口出现后的首次量画面那一步（它会走同一个记忆值再夹一次）。
+       */
+      const remembered = deps.getMirrorSize?.(session.serial, orientationOf(session.screen)) ?? null
+      const primaryWork = screen.getPrimaryDisplay().workAreaSize
+      const initialSize =
+        remembered === null
+          ? autoInitialSize
+          : {
+              width: Math.min(remembered.width, primaryWork.width),
+              height: Math.min(remembered.height, primaryWork.height),
+            }
       const win = new BrowserWindow({
         width: initialSize.width,
         height: initialSize.height,
@@ -250,8 +371,18 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
          * 上下各约 260px 的黑带，看起来像投屏坏了。
          */
         const videoRect = await measureStableVideoRect(hwnd)
-        const videoWidth = videoRect === null ? 0 : videoRect.right - videoRect.left
-        const videoHeight = videoRect === null ? 0 : videoRect.bottom - videoRect.top
+        /*
+         * 视频尺寸是**可变**的（liveVideo），刻意不用 const 常量。
+         *
+         * 设备中途转屏时，scrcpy 会把自己的子窗口改成另一个方向的尺寸，
+         * 而父窗口的形状是我们建的 —— 必须跟着变形。用常量时，转屏之后
+         * onResize 仍按旧宽高比摆画面，用户看到的是「手机已经竖过来了、
+         * 投屏窗口还是横的，画面挤在中间一条」。
+         */
+        const liveVideo = {
+          width: videoRect === null ? 0 : videoRect.right - videoRect.left,
+          height: videoRect === null ? 0 : videoRect.bottom - videoRect.top,
+        }
 
         /*
          * 把窗口收缩到「刚好装下画面」的尺寸。
@@ -263,13 +394,63 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
          * 用 setContentSize：它设的是内容区（不含窗口边框），
          * 与 windowFitSize 的语义一致（那个函数已经把顶栏/侧边栏算进去了）。
          */
-        if (videoWidth > 0 && videoHeight > 0) {
+        /*
+         * 「自动尺寸」= 不看记忆、纯按算式算完并夹进屏幕的那一版，给它自己留个位置。
+         *
+         * 这里只**算**不应用：clampToWorkArea 与 fitContentIntoWorkArea 的首趟是同一套
+         * 算法（后者多的一趟只是用实测边框复核），所以算出来的数就等于「没有记忆时
+         * 窗口会变成的形状」。有记忆时把它填进 defaultSize —— 那才是「重置」该回的位置。
+         */
+        let autoDefaultSize: { width: number; height: number } | null = null
+        if (liveVideo.width > 0 && liveVideo.height > 0) {
           const scale = screen.getDisplayMatching(win.getBounds()).scaleFactor
-          const fitted = windowFitSize(videoWidth, videoHeight, scale)
-          win.setContentSize(fitted.width, fitted.height)
+          /*
+           * 优先用「用户上次在这个朝向下手拉的尺寸」。这里必须再做一次记忆读取
+           * （open() 开头那次只是给 new BrowserWindow 用）：那时还不知道窗口落在
+           * 哪个显示器上，夹屏只能用主屏；这一次能按真实所在显示器夹。
+           */
+          const remembered = rememberedContentSize(session.serial, win, session.screen)
+          markProgrammaticSize()
+          const autoWanted = windowFitSize(
+            liveVideo.width,
+            liveVideo.height,
+            scale,
+            DEFAULT_WINDOW_MAX_HEIGHT,
+            windowRatio(),
+          )
+          if (remembered !== null) {
+            /*
+             * 先按自动尺寸**真正应用一次**、量到落实后的结果，再切回记忆尺寸。
+             *
+             * 为什么不直接 clampToWorkArea 估一下就走：估算与真正落地之间还差
+             * fitContentIntoWorkArea 的第二趟（用 Win32 实测边框补缩）。那几像素
+             * 差会被 fitRect 摊成上下/左右黑边 —— 正是 0.11.14 修过的那个缺陷。
+             * 此刻窗口仍是 show:false（revealOnce 还没跑），这一步用户看不见。
+             */
+            autoDefaultSize = fitContentIntoWorkArea(win, autoWanted)
+          }
+          fitContentIntoWorkArea(win, remembered ?? autoWanted)
+          /*
+           * 尺寸定完还要夹位置：开窗的初始坐标来自用户上次的位置，
+           * 可能贴着屏幕右边。此时内容区 + 那圈不可见边框会把右边界顶出屏幕
+           * （真机实测外框右边界 1937 > 1920），必须按实测边框再推回来。
+           */
+          const here = win.getBounds()
+          const pushed = clampWindowPosition(
+            { x: here.x, y: here.y, width: here.width, height: here.height },
+            screen.getDisplayMatching(here).workArea,
+            measuredFrame(win),
+          )
+          if (pushed.x !== here.x || pushed.y !== here.y) {
+            win.setPosition(pushed.x, pushed.y)
+          }
         }
 
-        const result = embedWindow(hostHwnd, hwnd, fitRect(hostArea(win), videoWidth, videoHeight))
+        const result = embedWindow(
+          hostHwnd,
+          hwnd,
+          fitRect(hostArea(win), liveVideo.width, liveVideo.height),
+        )
         if (!result.ok || result.window === undefined) {
           revealOnce()
           deps.onEmbedFailed(session.serial, result.reason ?? 'unknown')
@@ -282,10 +463,74 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
          * 就持续触发，画面能跟着一起变；后者只在松手时触发一次，拖拽期间是个洞。
          */
         const childHwnd = result.window.childHwnd
+        /*
+         * 转屏补间进行中的标志。
+         *
+         * 补间期间窗口正一帧一帧地爬向目标尺寸，500ms 的几何自愈看门狗此时拿
+         * 「应有矩形」去比对，必然判成「尺寸不对」，一把把画面拽到动画终点 ——
+         * 补间立刻退化成瞬跳。所以动画期间让看门狗别管几何（z 序照常维护）。
+         */
+        let animating = false
+        /*
+         * 把键盘焦点交给 scrcpy。
+         *
+         * 不交的话 Ctrl+V / Ctrl+C / Ctrl+A 全落到 Chromium 渲染层上，
+         * 投屏里「电脑复制 → 手机粘贴」和「手机复制 → 电脑粘贴」都失效
+         * （用户在 0.11.1 上实测两个方向都没反应，根因就是这一条）。
+         * 详见 embed.ts 的 focusEmbedded。
+         */
+        focusEmbedded(childHwnd)
+        /*
+         * 窗口每次被激活都要重新交一次。
+         *
+         * win.focus() / 用户点任务栏 / Alt+Tab 回来时，Windows 会把焦点还给宿主窗口，
+         * Chromium 随即把焦点放到自己的渲染子窗口上 —— 用户这时按 Ctrl+V 又是无效的。
+         * 所以挂 'focus' 而不是只在嵌入那一刻设一次。
+         */
+        const onHostFocus = (): void => {
+          if (win.isDestroyed()) return
+          focusEmbedded(childHwnd)
+        }
+        win.on('focus', onHostFocus)
+        entry.cleanup.push(() => { win.off('focus', onHostFocus) })
+        /*
+         * 记住用户手拉的尺寸。
+         *
+         * 拖一次实测触发 30+ 次 resize，所以去抖：停下 MIRROR_SIZE_MEMORY_DEBOUNCE_MS
+         * 之后才写盘一次。拖拽中间态（刚拉到 500px 就继续拖）不该被记住。
+         *
+         * 三种 resize **不算**用户手拉，必须排除，否则记忆会被程序自己写坏：
+         *   - 补间进行中（animating）：那是转屏动画在爬坡；
+         *   - 程序刚改过尺寸（programmaticSizeUntil 时间窗）：setContentSize 的
+         *     resize 是异步回来的，布尔标志复位太早；
+         *   - 最大化/全屏：那时 getContentSize 是屏幕尺寸，记下来会让下次开窗
+         *     直接铺满 —— 用户会以为记忆坏了。
+         */
+        let memoryTimer: ReturnType<typeof setTimeout> | null = null
         const onResize = (): void => {
           if (win.isDestroyed()) return
           // 尺寸变化后按同一宽高比重新居中（拉伸窗口不会拉伸画面）
-          resizeEmbedded(childHwnd, fitRect(hostArea(win), videoWidth, videoHeight))
+          resizeEmbedded(childHwnd, fitRect(hostArea(win), liveVideo.width, liveVideo.height))
+          if (
+            deps.setMirrorSize !== undefined &&
+            !animating &&
+            !win.isMaximized() &&
+            !win.isFullScreen() &&
+            Date.now() >= programmaticSizeUntil
+          ) {
+            if (memoryTimer !== null) clearTimeout(memoryTimer)
+            memoryTimer = setTimeout(() => {
+              memoryTimer = null
+              if (win.isDestroyed()) return
+              const [width, height] = win.getContentSize()
+              deps.setMirrorSize?.(
+                session.serial,
+                orientationOf(entry.session.screen),
+                { width, height },
+              )
+            }, MIRROR_SIZE_MEMORY_DEBOUNCE_MS)
+            memoryTimer.unref?.()
+          }
           /*
            * resize 之后必须重新提层。
            *
@@ -300,7 +545,14 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
           clearHostTopmost(hostHwnd)
         }
         win.on('resize', onResize)
-        entry.cleanup.push(() => { win.off('resize', onResize) })
+        entry.cleanup.push(() => {
+          win.off('resize', onResize)
+          // 关窗时把还在去抖中的那次写盘取消掉：窗口已经没了，写它没有意义
+          if (memoryTimer !== null) {
+            clearTimeout(memoryTimer)
+            memoryTimer = null
+          }
+        })
 
         /*
          * 看门狗：兜住「不是 resize 引起」的抢层。
@@ -313,21 +565,55 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
          * 500ms 是「来得及」与「不折腾」的折中：真被压住后最多半秒内自动恢复，
          * 而人手点一下的间隔远大于它。
          */
+        /*
+         * 每 500ms 核对三件**事实**，只在不对时才动手：
+         *   - 子窗口被压到下面 → 提回顶层；
+         *   - 宿主被置顶       → 摘掉置顶；
+         *   - 子窗口尺寸不对   → 按当前比例重新摆好。
+         *
+         * 「宿主被置顶」是用户在实机上提的：投屏窗口一旦置顶，切到浏览器/聊天工具时
+         * 它照样盖在最上面，看起来像「投屏把别的应用挡住了」。置顶位不是我们设的
+         * （整个工程里没有 alwaysOnTop；实测宿主会在投屏后十几秒自己变成 0x200108，
+         * 而且是粘住的 —— 不改就一直在），所以只能运行期反复核对并清掉。
+         *
+         * 「尺寸不对」是真机踩到的缺陷：scrcpy 在设备转屏的**那一瞬间**会自己
+         * Resize 它自己的子窗口，与我们同一时刻算出的矩形撞车时，后到的 scrcpy 赢 ——
+         * 子窗口就停死在一个错误尺寸上。实测：宿主窗口 443x908 完全正常，画面却只剩
+         * 168x369（同比例缩到 0.45 倍），用户看到的是「画面只占左上角一小块」，
+         * 而此后再没有任何事件会去纠正它（转屏轮询只在「朝向翻转」那一次动作，
+         * resize 事件也不会再发生）。
+         *
+         * 用「应有矩形 vs 实测矩形」比对，就完全不依赖事件时序：谁抢过尺寸，
+         * 500ms 内都会被纠回来。
+         */
         const watchdog = setInterval(() => {
           if (win.isDestroyed()) return
-          /*
-           * 每一项都只在「真的需要」时才动手，所以正常情况下这个定时器完全无感：
-           *   - 子窗口被压到下面 → 提回顶层；
-           *   - 宿主被置顶       → 摘掉置顶。
-           *
-           * 第二条是用户在实机上提的：投屏窗口一旦置顶，切到浏览器/聊天工具时它照样
-           * 盖在最上面，看起来像「投屏把别的应用挡住了」。置顶位不是我们设的
-           * （整个工程里没有 alwaysOnTop；实测宿主会在投屏后十几秒自己变成 0x200108，
-           * 而且是粘住的 —— 不改就一直在），所以只能运行期反复核对并清掉。
-           */
+          // 补间期间几何由动画负责，别跟它抢（详见 animating 的声明处）
+          if (animating) return
           if (needsRaise(visibleChildHandles(hostHwnd), childHwnd)) {
             raiseEmbedded(hostHwnd, childHwnd)
           }
+          clearHostTopmost(hostHwnd)
+          /*
+           * 几何自愈只比**宽高**，不比位置。
+           *
+           * 位置没法直接比：MoveWindow 的子窗口坐标相对**父窗口客户区**，
+           * 而 windowRectOf 给的是**屏幕坐标**，两者之间差一个「宿主客户区原点」，
+           * 而无边框窗口还有约 8px 量不准的隐形边框（见 fitContentIntoWorkArea）。
+           * 好在位置本来就是我们自己设的、scrcpy 只改尺寸不改位置 ——
+           * 尺寸一不对，下面这次 resizeEmbedded 会把位置一起写回正确值。
+           *
+           * liveVideo 还是 0（视频尺寸没量出来）时不动手：那时 fitRect 会退化成
+           * 「铺满可用区域」，等于把画面拉伸到变形，比维持现状更糟。
+           */
+          if (liveVideo.width <= 0 || liveVideo.height <= 0) return
+          const measured = windowRectOf(childHwnd)
+          if (measured === null) return
+          const wanted = fitRect(hostArea(win), liveVideo.width, liveVideo.height)
+          const actualSize = { x: 0, y: 0, width: measured.right - measured.left, height: measured.bottom - measured.top }
+          if (sameRect(actualSize, { x: 0, y: 0, width: wanted.width, height: wanted.height })) return
+          resizeEmbedded(childHwnd, wanted)
+          raiseEmbedded(hostHwnd, childHwnd)
           clearHostTopmost(hostHwnd)
         }, ZORDER_WATCHDOG_MS)
         // 不让这个定时器拖住应用退出（与 devices/apps 的轮询同一手法）
@@ -348,7 +634,187 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
          * 黑边 —— 正是用户报的缺陷。
          */
         const [defaultWidth, defaultHeight] = win.getContentSize()
-        entry.defaultSize = { width: defaultWidth, height: defaultHeight }
+        /*
+         * 有记忆时**不能**记「这一刻的实际尺寸」：那个尺寸正是记忆值本身，
+         * 于是重置把它设回同一个数 —— 记忆清了、窗口没动，用户看到的是
+         * 「点了重置完全没反应」（0.11.18 真机复现的就是这一条）。
+         * 无记忆时仍记实测值：实测 539×900 与推算 523×900 差 16px，
+         * 重算会把那 16px 摊成上下黑边（0.11.14 修过的缺陷，不能退回去）。
+         */
+        entry.defaultSize = autoDefaultSize ?? { width: defaultWidth, height: defaultHeight }
+
+        /*
+         * 转屏跟随：每 1.5 秒问一句设备「你现在是横的还是竖的」。
+         *
+         * ===== 为什么只能轮询 =====
+         * adb 没有「方向变了」的推送通道；scrcpy 自己会跟着设备转，但它只改
+         * **自己**的子窗口尺寸，不会去动父窗口 —— 而父窗口的形状是我们建的。
+         * 所以唯一可靠的信息源就是问设备，且只能在宿主侧轮询。
+         *
+         * ===== 为什么只比朝向 =====
+         * sameOrientation 让「同一朝向内的尺寸微调」（分屏、导航栏收起、分辨率被
+         * 改成非标准值）不触发任何动作 —— 那些情况下画面方向没变，
+         * 重排窗口只会让用户正在看的窗口莫名其妙跳一下。
+         *
+         * 1.5 秒是「转屏后察觉不到」与「别把 adb 打满」的折中：一次 dumpsys 实测
+         * 约 140ms，且这一轮还没回来时下一轮直接跳过（probing 闸门），
+         * 所以设备卡住也不会堆积命令。
+         */
+        let probing = false
+        const orientationTimer = setInterval(() => {
+          if (win.isDestroyed() || probing) return
+          probing = true
+          void (async () => {
+            try {
+              const screenSize = await deps.screenOf(session.serial)
+              if (win.isDestroyed() || !entries.has(session.serial)) return
+              if (sameOrientation(screenSize, entry.session.screen)) return
+
+              /*
+               * 转屏了。四样东西必须一起更新，少更新任何一个都会在下一步暴露出来：
+               *   - entry.session.screen：resetSize 的回退算式要用（否则重置回旧朝向）；
+               *   - liveVideo：onResize 摆画面要用（否则按旧比例留黑边）；
+               *   - 窗口尺寸：不跟着变就是「横窗口里放竖画面」；
+               *   - entry.defaultSize：重置要回到**转屏后**的形状。
+               */
+              entry.session.screen = screenSize
+              // 转屏引起的尺寸变化不是用户手拉：别让它在 400ms 后覆盖掉记忆
+              markProgrammaticSize()
+              const nextVideo = videoSizeFor(screenSize, DEFAULT_MAX_SIZE)
+              // 先改宽高比：setContentSize 会同步触发 onResize，那一刻必须已是新比例
+              liveVideo.width = nextVideo.width
+              liveVideo.height = nextVideo.height
+              /*
+               * 最大化/全屏时 setContentSize 是空操作，但子窗口的矩形仍要重算 ——
+               * 所以只把「改窗口尺寸」这一步跳过，画面依旧跟着新比例居中。
+               */
+              if (win.isFullScreen() || win.isMaximized()) {
+                resizeEmbedded(childHwnd, fitRect(hostArea(win), liveVideo.width, liveVideo.height))
+                raiseEmbedded(hostHwnd, childHwnd)
+                clearHostTopmost(hostHwnd)
+              } else {
+                const display = screen.getDisplayMatching(win.getBounds())
+                const scale = display.scaleFactor
+                /*
+                 * 必须再钳一次屏幕可用区域：videoSizeFor 会把长边顶到 1920，
+                 * 横屏时据此算出的窗口比屏幕还宽（实测 1956 > 1920，右侧被推出屏幕外）。
+                 * 见 shared/mirror.ts 的 clampToWorkArea。
+                 *
+                 * 这里不再直接调 fitContentIntoWorkArea（它一步 setContentSize 到位、
+                 * 也就是瞬跳），而是先算出**目标矩形**，再补间过去；精确修正留到
+                 * settle 里做（动画终点那一刻才量得准）。
+                 */
+                const frame = measuredFrame(win)
+                /*
+                 * 转到的新朝向如果有记忆，就直接用记忆 —— 用户上一次在这个朝向下
+                 * 手拉的尺寸就是他想要的形状，转过来又变回自动尺寸等于没记住。
+                 */
+                const remembered = rememberedContentSize(session.serial, win, screenSize)
+                const autoSize = clampToWorkArea(
+                  windowFitSize(
+                    nextVideo.width,
+                    nextVideo.height,
+                    scale,
+                    DEFAULT_WINDOW_MAX_HEIGHT,
+                    windowRatio(),
+                  ),
+                  display.workAreaSize,
+                  frame,
+                )
+                const fitted =
+                  remembered === null
+                    ? autoSize
+                    : clampToWorkArea(remembered, display.workAreaSize, frame)
+                const current = win.getBounds()
+                /*
+                 * 尺寸夹完之后位置也要夹：只改尺寸不动左上角，竖屏窗口在屏幕右侧时
+                 * 转成 1920 宽，右边界会跑到 2674（屏幕只有 1920），
+                 * 用户看到画面一半在屏幕外、右上角关闭按钮点不到。
+                 */
+                const target = { x: current.x, y: current.y, width: fitted.width, height: fitted.height }
+                /*
+                 * 传 frame：位置钳制必须知道那圈不可见边框，否则会把内容区
+                 * 放行到「屏幕宽 - 内容宽」，真实外框随即超出屏幕（真机 1937 > 1920）。
+                 */
+                const placed = clampWindowPosition(target, display.workArea, frame)
+                target.x = placed.x
+                target.y = placed.y
+                // 转过来的这一趟也存自动尺寸：有记忆时 fitted 是记忆值，不能拿去当重置目标
+                entry.defaultSize = { width: autoSize.width, height: autoSize.height }
+                /*
+                 * 收尾：补间到终点后走一趟原来的精确路径。
+                 *
+                 * 补间用的是「按实测边框夹过的目标」，落到真机上可能还差几个像素
+                 * （边框宽度与内容区尺寸弱相关），所以终点再精确夹一次并把画面铺满。
+                 */
+                const settle = (): void => {
+                  if (win.isDestroyed()) return
+                  // 补间刚结束（animating 已复位），这里仍属程序性改尺寸
+                  markProgrammaticSize()
+                  const exact = fitContentIntoWorkArea(
+                    win,
+                    remembered ??
+                      windowFitSize(
+                        nextVideo.width,
+                        nextVideo.height,
+                        scale,
+                        DEFAULT_WINDOW_MAX_HEIGHT,
+                        windowRatio(),
+                      ),
+                  )
+                  const after = win.getBounds()
+                  const pushBack = clampWindowPosition(
+                    after,
+                    screen.getDisplayMatching(after).workArea,
+                    measuredFrame(win),
+                  )
+                  if (pushBack.x !== after.x || pushBack.y !== after.y) {
+                    win.setPosition(pushBack.x, pushBack.y)
+                  }
+                  entry.defaultSize =
+                    remembered === null
+                      ? { width: exact.width, height: exact.height }
+                      : autoSize
+                  resizeEmbedded(childHwnd, fitRect(hostArea(win), liveVideo.width, liveVideo.height))
+                  raiseEmbedded(hostHwnd, childHwnd)
+                  clearHostTopmost(hostHwnd)
+                }
+                const unchanged =
+                  sameRect(
+                    { x: 0, y: 0, width: current.width, height: current.height },
+                    { x: 0, y: 0, width: target.width, height: target.height },
+                  ) &&
+                  current.x === target.x &&
+                  current.y === target.y
+                if (unchanged) {
+                  settle()
+                } else {
+                  animating = true
+                  animateWindowRect(
+                    win,
+                    current,
+                    target,
+                    // 每帧把画面重新铺进新的内容区：否则窗口在长大、画面不动，四周露黑
+                    () => {
+                      if (win.isDestroyed()) return
+                      resizeEmbedded(childHwnd, fitRect(hostArea(win), liveVideo.width, liveVideo.height))
+                    },
+                    () => {
+                      animating = false
+                      settle()
+                    },
+                  )
+                }
+              }
+            } catch {
+              // 探测/重排失败不该影响投屏：下一轮再来，画面维持现状
+            } finally {
+              probing = false
+            }
+          })()
+        }, ORIENTATION_WATCHDOG_MS)
+        orientationTimer.unref?.()
+        entry.cleanup.push(() => { clearInterval(orientationTimer) })
 
         /*
          * 到这一步画面已经在窗口里、位置和尺寸都已定型 —— 第一次显示就是最终样子。
@@ -386,9 +852,9 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
        * 而 fitRect 会把这 16px 的缺口摊成上下各 17px 的黑带 —— 正是用户截图里的样子。
        * 记住实测值，重置就不会再和真实窗口对不上。
        *
-       * 已知取舍（写在明处）：设备中途转屏后，重置回到的是「打开时的形状」。
-       * 旧实现其实也没做成转屏适配 —— session.screen 在会话期内不会更新，
-       * 重算用的永远是启动那一刻探测到的那一份。
+       * 已知取舍（写在明处）：设备中途转屏后点重置，回到的是**转屏那一刻**记下的
+       * 形状 —— 不是「打开时」的。因为转屏跟随（见 open() 里的 orientationTimer）
+       * 会同时更新 defaultSize 与 session.screen，两处口径始终一致。
        */
       const fallbackSize = (): void => {
         const video = videoSizeFor(entry.session.screen, DEFAULT_MAX_SIZE)
@@ -396,9 +862,21 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
           video.width,
           video.height,
           screen.getDisplayMatching(entry.win.getBounds()).scaleFactor,
+          DEFAULT_WINDOW_MAX_HEIGHT,
+          windowRatio(),
         )
         entry.win.setContentSize(size.width, size.height)
       }
+
+      /*
+       * 重置 = 回到自动算式，所以记忆必须一起清掉。
+       *
+       * 不清的话：用户手拉出一个 1600 宽的大窗口 → 点「重置窗口大小」→ 窗口缩回
+       * 自动尺寸看着正常 → 关掉重开/转一次屏，又变回 1600 宽。用户会觉得重置没生效。
+       * 两个朝向一起清：他点重置的意思通常是"别记着我调过的"。
+       */
+      deps.clearMirrorSize?.(serial)
+      markProgrammaticSize()
 
       /*
        * 最大化 / 全屏状态下 setContentSize 是空操作。
@@ -447,6 +925,28 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
 const ZORDER_WATCHDOG_MS = 500
 
 /**
+ * 转屏跟随的轮询周期（毫秒）。
+ *
+ * 用户手动把手机转过去之后，投屏窗口最多 0.7 秒发现 —— 再慢会被当成「没适配」。
+ * 原来是 1.5 秒：即使后面加了补间，光是「发现转屏」就要等 1.5 秒，观感仍然是
+ * 「点了没反应，然后突然动」；0.7 秒才和 180ms 的补间配得上。
+ * 代价是 dumpsys 频率从每 1.5 秒一次变每 0.7 秒一次（每次实测约 140ms）——
+ * 只在投屏窗口存在时跑，可接受。
+ */
+const ORIENTATION_WATCHDOG_MS = 700
+
+/**
+ * 转屏补间的时长（毫秒）。
+ *
+ * 180ms：短于人能察觉「这是两步」的阈值（约 200ms），又长到能看清是连续长大的。
+ * 再短就退化成瞬跳，再长会跟手机自己的转屏动画（约 300ms）错位、显得拖沓。
+ */
+const ORIENTATION_ANIMATION_MS = 180
+
+/** 补间的帧间隔（毫秒）。16 ≈ 60fps，与显示器刷新对齐。 */
+const ORIENTATION_ANIMATION_FRAME_MS = 16
+
+/**
  * 「点了投屏但窗口迟迟不出现」的兜底上限（毫秒）。
  *
  * findWindowByTitle 自己最多等 10 秒（scrcpy 冷启动实测 6–8 秒），这里留 2 秒余量。
@@ -464,6 +964,137 @@ function hwndOfHost(win: BrowserWindow): number {
 
 /** 量视频尺寸时的最小可信边长（像素）。比这小说明窗口还没被 scrcpy 定型。 */
 const MIN_TRUSTED_VIDEO_SIDE = 320
+
+/**
+ * 把内容区尺寸夹进屏幕可用区域，并**真正应用**到窗口上。
+ *
+ * ===== 为什么要两趟（真机踩到的第五个缺陷）=====
+ * 无边框窗口（frame:false）在 Windows 上仍有约 8px 的隐形缩放边框，只体现在
+ * 窗口外框上，getBounds() - getContentSize() 在**改尺寸之前**读不到它
+ * （实测：改之前差 0，改完之后外框 1936 而内容区 1920）。
+ * 于是按「边框 0」算出的 1920 内容区，落到屏幕上占 1936 —— 右边被切掉 8px。
+ *
+ * 所以先按当前边框估一次并应用，再量一次**新尺寸下**的真实边框，超标才补缩一次。
+ * 只补一次即可：边框宽度与内容区尺寸无关，第二趟量到的就是最终值。
+ *
+ * @returns 最终应用的内容区尺寸
+ */
+function fitContentIntoWorkArea(
+  win: BrowserWindow,
+  wanted: { width: number; height: number },
+): { width: number; height: number } {
+  const display = screen.getDisplayMatching(win.getBounds())
+  const workArea = display.workAreaSize
+  const scale = display.scaleFactor > 0 ? display.scaleFactor : 1
+  /*
+   * 这里必须用 measuredFrame 而不是 frameOf：frameOf 对 frame:false 的窗口恒为 0，
+   * 第一趟就会按满宽 setContentSize（实测内容区 1920 → 外框 1936），
+   * 虽然紧随其后的复核会补缩回来，但屏幕上会闪一帧「窗口比屏幕还宽」。
+   * 真机 0.11.14 采样抓到了这一帧（host=1936x891 持续约 46ms）。
+   */
+  const applied = clampToWorkArea(wanted, workArea, measuredFrame(win))
+  win.setContentSize(applied.width, applied.height)
+
+  /*
+   * 用 Win32 的**真实**窗口矩形复核。
+   * frame:false 的窗口在 Windows 上有一圈不可见的缩放边框（实测 8px/边），
+   * 但 Electron 的 getBounds() 对这类窗口返回的是内容区尺寸 ——
+   * getBounds() - getContentSize() 恒为 0，frameOf() 永远测不出这圈边框。
+   * 只有 GetWindowRect 才看得见它，所以这里用实测值反推该让出多少。
+   */
+  const real = windowRectOf(hwndOfHost(win))
+  if (real === null) return applied
+  const realWidth = (real.right - real.left) / scale
+  const realHeight = (real.bottom - real.top) / scale
+  if (realWidth <= workArea.width + 1 && realHeight <= workArea.height + 1) return applied
+  const shrunk = clampToWorkArea(applied, workArea, {
+    width: Math.max(0, realWidth - applied.width),
+    height: Math.max(0, realHeight - applied.height),
+  })
+  if (shrunk.width !== applied.width || shrunk.height !== applied.height) {
+    win.setContentSize(shrunk.width, shrunk.height)
+  }
+  return shrunk
+}
+
+/**
+ * 宿主窗口**真实**的边框尺寸（DIP）。
+ *
+ * 与 frameOf 的区别：frameOf 用 getBounds() - getContentSize()，对 frame:false 的窗口
+ * 恒为 0 —— Electron 对这类窗口的 getBounds 直接返回内容区尺寸，看不见那圈约 8px
+ * 的不可见缩放边框；这里改用 GetWindowRect 实测，任何时刻都量得到。
+ * 补间要求「动手之前一次算准目标矩形」，所以需要这个值。
+ */
+function measuredFrame(win: BrowserWindow): { width: number; height: number } {
+  const real = windowRectOf(hwndOfHost(win))
+  if (real === null) return frameOf(win)
+  const display = screen.getDisplayMatching(win.getBounds())
+  const scale = display.scaleFactor > 0 ? display.scaleFactor : 1
+  const content = win.getContentBounds()
+  return {
+    width: Math.max(0, Math.round((real.right - real.left) / scale - content.width)),
+    height: Math.max(0, Math.round((real.bottom - real.top) / scale - content.height)),
+  }
+}
+
+/**
+ * 把窗口从 from 补间到 to（位置与尺寸一起动）。
+ *
+ * ===== 为什么补间而不是一步到位 =====
+ * 竖屏 443x908 → 横屏 1920x884 一步 setContentSize，屏幕上是「啪」地跳一下：
+ * 中间没有任何帧，看起来像换了个窗口。escrcpy 那种「自然」的观感本质上就是补间 ——
+ * 180ms、60fps、ease-out，人眼读到的是同一个窗口在长大。
+ *
+ * 用 setBounds 而不是 setContentSize：只有前者能同时改位置，否则窗口会在最后一帧
+ * 「平移」到正确位置，比不补间更突兀。
+ *
+ * @param onStep 每一帧应用完尺寸之后调用（调用方用来把画面重新铺满）
+ * @param onDone 补间结束（已落到精确的 to）后调用
+ */
+function animateWindowRect(
+  win: BrowserWindow,
+  from: Rect,
+  to: Rect,
+  onStep: () => void,
+  onDone: () => void,
+): void {
+  const startedAt = Date.now()
+  const timer = setInterval(() => {
+    if (win.isDestroyed()) {
+      clearInterval(timer)
+      return
+    }
+    const elapsed = Date.now() - startedAt
+    if (elapsed >= ORIENTATION_ANIMATION_MS) {
+      clearInterval(timer)
+      win.setBounds({ x: to.x, y: to.y, width: to.width, height: to.height })
+      onStep()
+      onDone()
+      return
+    }
+    const step = lerpRect(from, to, easeOutCubic(elapsed / ORIENTATION_ANIMATION_MS))
+    win.setBounds({ x: step.x, y: step.y, width: step.width, height: step.height })
+    onStep()
+  }, ORIENTATION_ANIMATION_FRAME_MS)
+  // 不让补间定时器拖住应用退出（与 devices/apps 的轮询同一手法）
+  timer.unref?.()
+}
+
+/**
+ * 窗口边框占的额外宽高（DIP）。
+ *
+ * setContentSize 设的是内容区，但窗口在屏幕上占到的是「内容区 + 边框」。
+ * 真机实测：内容区 1920 时外框 1928 —— 右边界 1928 > 1920，被切掉 8px。
+ * 夹尺寸时把这个差额算进可用区域，窗口才真的完整落在屏幕里。
+ */
+function frameOf(win: BrowserWindow): { width: number; height: number } {
+  const outer = win.getBounds()
+  const [contentWidth, contentHeight] = win.getContentSize()
+  return {
+    width: Math.max(0, outer.width - contentWidth),
+    height: Math.max(0, outer.height - contentHeight),
+  }
+}
 
 /**
  * 等 scrcpy 窗口尺寸**稳定**下来，再返回它的矩形。

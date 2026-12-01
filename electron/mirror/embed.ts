@@ -42,6 +42,8 @@ const GW_HWNDNEXT = 2
 const HWND_TOP = 0
 /** SetWindowPos 标志：只改 z 序，不动位置/尺寸、不抢焦点、不碰 owner 的 z 序。 */
 const SWP_ONLY_ZORDER = 0x0001 | 0x0002 | 0x0010 | 0x0200
+/** SetWindowPos 标志：通知窗口样式（GWL_STYLE）已变更，强制重算非客户区/客户区尺寸。 */
+const SWP_FRAMECHANGED = 0x0020
 /** SetWindowPos 标志：只改置顶位，不动位置/尺寸、不抢焦点、不激活。 */
 const SWP_ONLY_TOPMOST = 0x0001 | 0x0002 | 0x0010
 /** GWL_EXSTYLE 与它的「置顶」位。 */
@@ -102,6 +104,12 @@ interface Win32 {
     cy: number,
     flags: number,
   ) => boolean
+  /* —— 键盘焦点交接用的（见 focusEmbedded） —— */
+  GetWindowThreadProcessId: (hwnd: KoffiPtr, out: Buffer) => number
+  AttachThreadInput: (attach: number, to: number, attachFlag: boolean) => boolean
+  SetFocus: (hwnd: KoffiPtr) => KoffiPtr
+  GetFocus: () => KoffiPtr
+  GetCurrentThreadId: () => number
 }
 
 let win32: Win32 | null = null
@@ -123,6 +131,7 @@ function lib(): Win32 {
     address: (ptr: unknown) => bigint | number
   }
   const user32 = koffi.load('user32.dll')
+  const kernel32 = koffi.load('kernel32.dll')
   /* 回调原型必须先声明类型，koffi 才肯把 JS 函数传给 EnumWindows。 */
   koffi.proto('bool __stdcall enumProc(void *hwnd, intptr lParam)')
 
@@ -149,6 +158,11 @@ function lib(): Win32 {
     IsWindowVisible: user32.func('bool __stdcall IsWindowVisible(void *hwnd)') as never,
     SetWindowPos:
       user32.func('bool __stdcall SetWindowPos(void *hwnd, void *after, int x, int y, int cx, int cy, uint32_t flags)') as never,
+    GetWindowThreadProcessId: user32.func('uint32_t __stdcall GetWindowThreadProcessId(void *hwnd, _Out_ uint32_t *pid)') as never,
+    AttachThreadInput: user32.func('bool __stdcall AttachThreadInput(uint32_t idAttach, uint32_t idAttachTo, bool fAttach)') as never,
+    SetFocus: user32.func('void *__stdcall SetFocus(void *hwnd)') as never,
+    GetFocus: user32.func('void *__stdcall GetFocus()') as never,
+    GetCurrentThreadId: kernel32.func('uint32_t __stdcall GetCurrentThreadId()') as never,
   }
   return win32
 }
@@ -258,7 +272,7 @@ export function raiseEmbedded(hostHwnd: number, childHwnd: number): boolean {
   try {
     const l = lib()
     if (!l.IsWindow(childHwnd)) return false
-    l.SetWindowPos(childHwnd, HWND_TOP, 0, 0, 0, 0, SWP_ONLY_ZORDER)
+    l.SetWindowPos(childHwnd, HWND_TOP, 0, 0, 0, 0, SWP_ONLY_ZORDER | SWP_FRAMECHANGED)
     // 用「再枚举一次」验收，而不是信任 SetWindowPos 的返回值：
     // 它返回 true 只代表调用成功，不代表最终顺序（可能有别的窗口刚好插进来）。
     return isEmbeddedOnTop(hostHwnd, childHwnd)
@@ -365,7 +379,7 @@ export function embedWindow(hostHwnd: number, childHwnd: number, rect: EmbedRect
      * 下面 —— 那种情况下画面能看见（原生窗口被压住也会被合成），鼠标却全被
      * WebView 吃掉，正是「投屏一会儿之后点不动」的现场。窗口一建出来就要在上面。
      */
-    l.SetWindowPos(childHwnd, HWND_TOP, 0, 0, 0, 0, SWP_ONLY_ZORDER)
+    l.SetWindowPos(childHwnd, HWND_TOP, 0, 0, 0, 0, SWP_ONLY_ZORDER | SWP_FRAMECHANGED)
 
     /*
      * 验收断言：GetParent 必须真的等于宿主。
@@ -393,6 +407,47 @@ export function embedWindow(hostHwnd: number, childHwnd: number, rect: EmbedRect
   } catch (err) {
     loadError = err instanceof Error ? err.message : String(err)
     return { ok: false, reason: loadError }
+  }
+}
+
+/**
+ * 把键盘焦点交给嵌入的 scrcpy 子窗口。
+ *
+ * 为什么必须显式做：SetParent 之后子窗口只是「画在」宿主客户区里，
+ * 键盘焦点仍留在 Chromium 的 Chrome_RenderWidgetHostHWND 上 ——
+ * 用户按 Ctrl+V / Ctrl+C / Ctrl+A 全被渲染层吃掉，scrcpy 一个键也收不到。
+ * 实测（WinForms 宿主复现）：只激活宿主 + 点画面区，GetFocus() 仍是宿主线程的窗口，
+ * 粘贴无效；先 AttachThreadInput 再 SetFocus(child) 之后 Ctrl+V 才真的送进设备。
+ *
+ * 为什么必须 attach：SetFocus 只能设**本线程**窗口的焦点，跨线程直接调用返回 0。
+ * attach 到对方输入队列之后，两个线程共享焦点状态，SetFocus 才生效。
+ * 用完立刻 detach，避免把两个线程的输入队列长期绑在一起。
+ *
+ * 全程 try/catch：焦点交接是「锦上添花」，失败也不能影响投屏本身。
+ */
+export function focusEmbedded(childHwnd: number): boolean {
+  if (childHwnd === 0) return false
+  try {
+    const l = lib()
+    if (!l.IsWindow(childHwnd)) return false
+    const self = l.GetCurrentThreadId()
+    const pid = Buffer.alloc(4)
+    const target = l.GetWindowThreadProcessId(childHwnd, pid)
+    if (target === 0 || target === self) {
+      // 同一线程：不需要 attach，直接设焦点即可（正常不会走到这里）
+      l.SetFocus(childHwnd)
+      return l.address(l.GetFocus()) === childHwnd
+    }
+    if (!l.AttachThreadInput(self, target, true)) return false
+    try {
+      l.SetFocus(childHwnd)
+      // 用 GetFocus 的**事实**验收，而不是 SetFocus 的返回值（它只是「上一个焦点窗口」）
+      return l.address(l.GetFocus()) === childHwnd
+    } finally {
+      l.AttachThreadInput(self, target, false)
+    }
+  } catch {
+    return false
   }
 }
 

@@ -64,6 +64,7 @@ export function MirrorWindow(props: MirrorWindowProps = {}) {
   )
   const model = props.initial?.model ?? storeModel
   const [busyKey, setBusyKey] = useState<DeviceKey | null>(null)
+  const [rotating, setRotating] = useState(false)
   const [notice, setNotice] = useState('')
   const [ready, setReady] = useState(false)
 
@@ -89,6 +90,32 @@ export function MirrorWindow(props: MirrorWindowProps = {}) {
   }, [serial])
 
   /*
+   * 补一次「会话已经开起来了」的事实核对。
+   *
+   * 为什么必需：主进程是**先** open(会话) 建出这个窗口、**紧接着**才把 started
+   * 广播给所有窗口 —— 而本窗口那一刻才刚创建，上面那个 useEffect 的订阅晚于广播，
+   * 于是 started 永远收不到，ready 恒为 false。正常情况看不出来（提示文字被原生
+   * 子窗口整个盖住），但子窗口一没铺满，用户看到的就是「大半黑屏 + 一行
+   * 正在启动投屏…」。所以挂载时直接问一次会话列表：里面还有这台设备，会话就是活的。
+   */
+  useEffect(() => {
+    if (serial === '' || !window.api?.mirror) return
+    let alive = true
+    void (async () => {
+      try {
+        const listed = await window.api.mirror.list()
+        if (!alive) return
+        if (listed.ok && listed.data.some((item) => item.serial === serial)) setReady(true)
+      } catch {
+        // 列不出会话不该影响投屏：窗口的生命周期本来由主进程管
+      }
+    })()
+    return () => {
+      alive = false
+    }
+  }, [serial])
+
+  /*
    * 重置窗口大小。
    *
    * 失败静默：这个动作没有"失败态"可言 —— 窗口不在时主进程那边是空操作。
@@ -98,6 +125,25 @@ export function MirrorWindow(props: MirrorWindowProps = {}) {
     if (serial === '') return
     await window.api.mirror.resetSize({ serial })
   }, [serial])
+
+  /*
+   * 切换横竖屏。
+   *
+   * 失败要**说出来**（与 resetSize 相反）：resetSize 失败时窗口什么都不变，
+   * 用户自己就能看出来；而转屏失败的表现是「点了没反应」，不给原因的话
+   * 用户只会以为是按钮坏了。错误文案沿用既有错误码（设备掉线 / 没 adb）。
+   */
+  const rotate = useCallback(async () => {
+    if (serial === '' || rotating) return
+    setRotating(true)
+    try {
+      const result = await window.api.device.rotate({ serial })
+      if (!result.ok) setNotice(errorText(result.error))
+      else setNotice('')
+    } finally {
+      setRotating(false)
+    }
+  }, [serial, rotating])
 
   const press = useCallback(async (key: DeviceKey) => {
     if (serial === '' || busyKey !== null) return
@@ -211,7 +257,13 @@ export function MirrorWindow(props: MirrorWindowProps = {}) {
             {notice !== '' ? notice : ready ? t('mirror.waiting') : t('mirror.opening')}
           </p>
         </div>
-        <MirrorSidebar onPress={(key) => { void press(key) }} busyKey={busyKey} disabled={serial === ''} />
+        <MirrorSidebar
+          onPress={(key) => { void press(key) }}
+          busyKey={busyKey}
+          disabled={serial === ''}
+          onRotate={() => { void rotate() }}
+          rotating={rotating}
+        />
       </div>
       {notice !== '' && (
         <div className="shrink-0 border-t border-amber-700 bg-amber-900/40 px-3 py-1.5 text-[11px] leading-snug text-amber-200">

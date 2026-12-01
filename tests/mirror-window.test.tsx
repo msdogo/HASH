@@ -159,7 +159,8 @@ describe('MirrorWindow', () => {
     )
     const sidebar = /<nav[^>]*>([\s\S]*?)<\/nav>/.exec(html)?.[1] ?? ''
     expect(sidebar).not.toBe('')
-    expect((sidebar.match(/disabled=""/g) ?? []).length).toBe(6)
+    // 6 个按键 + 顶部「切换横竖屏」按钮（没有 serial 时它同样禁用）
+    expect((sidebar.match(/disabled=""/g) ?? []).length).toBe(7)
   })
 
   it('顶栏有「重置窗口大小」按钮（拉乱窗口后能一键恢复）', () => {
