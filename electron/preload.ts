@@ -39,7 +39,7 @@ import type { BatchRunData } from '../src/shared/batch'
 import type { CaptureResult, RecordStarted } from '../src/shared/capture'
 import type { AppDetail, AppEntry, InstallProgress } from '../src/shared/apps'
 import type { DragOutFailure, DragOutProgress } from '../src/shared/drag'
-import type { MirrorEvent, MirrorSession, ScreenSize } from '../src/shared/mirror'
+import type { MirrorDragFrame, MirrorEvent, MirrorSession, ScreenSize } from '../src/shared/mirror'
 import type { DevicesChangedBatch, DevicesListData, FsListData, IpcResult } from '../src/shared/types'
 import type { FsOpData, FsRemoveFactsData, LocalFileStat, LocalListData } from '../src/shared/file-ops'
 import type { SettingsData } from '../src/shared/settings'
@@ -385,6 +385,19 @@ export function buildApi(deps: PreloadDeps): DshApi {
         }
         deps.on(CH.MIRROR_CHANGED, listener)
         return () => { deps.off(CH.MIRROR_CHANGED, listener) }
+      },
+      /**
+       * 订阅拖拽冻结帧；返回退订函数。
+       *
+       * 载荷是一帧 JPEG data URL（空串 = 解冻）。它不是状态，只是「这块地方
+       * 刚才长什么样」，所以每次都要整帧替换，渲染层不做任何合并。
+       */
+      onDragFrame: (callback: (frame: MirrorDragFrame) => void): (() => void) => {
+        const listener = (_event: unknown, payload: unknown): void => {
+          callback(payload as MirrorDragFrame)
+        }
+        deps.on(CH.MIRROR_DRAG_FRAME, listener)
+        return () => { deps.off(CH.MIRROR_DRAG_FRAME, listener) }
       },
     },
   } satisfies DshApi

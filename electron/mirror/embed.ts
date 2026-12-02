@@ -32,6 +32,8 @@ const WS_POPUP = 0x80000000
 const WS_CAPTION = 0x00c00000
 const WS_THICKFRAME = 0x00040000
 const SW_SHOW = 5
+/** 隐藏窗口（winuser.h 的 SW_HIDE）。与 SW_SHOW 配对：拖拽期间把画面藏起来。 */
+const SW_HIDE = 0
 /** 窗口标题上限（Windows 标题实际不会超过这个量级；缓冲区只分配一次）。 */
 const TITLE_MAX = 4096
 
@@ -56,6 +58,28 @@ const GWL_EXSTYLE = -20
  */
 const HWND_NOTOPMOST = 0xfffffffe
 
+/* —— 拖拽冻结帧抓图用（wingdi.h / winuser.h 原值）—— */
+
+/**
+ * PrintWindow 的 PW_RENDERFULLCONTENT。
+ *
+ * 必须带这个标志：实测（Win32 探针）对 scrcpy 的 SDL_app 子窗口，
+ * PrintWindow(hwnd, hdc, 0) 抓到的是**全黑**，只有 flags=2 才能拿到真实画面
+ * —— scrcpy 用 Direct3D 渲染，内容不在 GDI 表面里，要靠这个标志让 DWM 合成一份。
+ */
+const PW_RENDERFULLCONTENT = 0x00000002
+/** GetDIBits：按 BITMAPINFO 里的颜色表/格式取像素。 */
+const DIB_RGB_COLORS = 0
+/** BITMAPINFOHEADER 的 biCompression：不压缩（32 位 BGRA）。 */
+const BI_RGB = 0
+/** BITMAPINFOHEADER 固定 40 字节（不含颜色表时）。 */
+const BITMAPINFO_SIZE = 40
+/**
+ * 抓帧的尺寸上限（单边）。超过就放弃抓帧（降级成「黑一下」），
+ * 免得一次异常尺寸把 width*height*4 的分配搞成几百 MB。
+ */
+const MAX_CAPTURE_SIDE = 8192
+
 /** 一个已嵌入的 scrcpy 窗口。 */
 export interface EmbeddedWindow {
   /** scrcpy 的原生窗口句柄（number）。 */
@@ -76,6 +100,19 @@ export interface EmbedRect {
   y: number
   width: number
   height: number
+}
+
+/** 一次抓帧的结果（拖拽冻结帧用）。 */
+export interface CapturedFrame {
+  width: number
+  height: number
+  /**
+   * 顶朝下（biHeight = -height）的 32 位 BGRA 像素，长度 width*height*4。
+   *
+   * 这个布局与 Electron 的 nativeImage.createFromBitmap 要求的完全一致，
+   * 所以调用方可以直接把它转成图片，不需要再逐像素重排。
+   */
+  bitmap: Buffer
 }
 
 /** koffi 的指针表示（不能当数字用，必须过 koffi.address）。 */
@@ -110,6 +147,24 @@ interface Win32 {
   SetFocus: (hwnd: KoffiPtr) => KoffiPtr
   GetFocus: () => KoffiPtr
   GetCurrentThreadId: () => number
+  /* —— 抓帧（见 captureWindow）：user32 的窗口 DC / PrintWindow，gdi32 的 DIB —— */
+  GetDC: (hwnd: KoffiPtr) => KoffiPtr
+  ReleaseDC: (hwnd: KoffiPtr, hdc: KoffiPtr) => number
+  PrintWindow: (hwnd: KoffiPtr, hdc: KoffiPtr, flags: number) => boolean
+  CreateCompatibleDC: (hdc: KoffiPtr) => KoffiPtr
+  CreateCompatibleBitmap: (hdc: KoffiPtr, width: number, height: number) => KoffiPtr
+  SelectObject: (hdc: KoffiPtr, obj: KoffiPtr) => KoffiPtr
+  DeleteObject: (obj: KoffiPtr) => boolean
+  DeleteDC: (hdc: KoffiPtr) => boolean
+  GetDIBits: (
+    hdc: KoffiPtr,
+    bitmap: KoffiPtr,
+    start: number,
+    lines: number,
+    bits: Buffer,
+    info: Buffer,
+    usage: number,
+  ) => number
 }
 
 let win32: Win32 | null = null
@@ -132,6 +187,8 @@ function lib(): Win32 {
   }
   const user32 = koffi.load('user32.dll')
   const kernel32 = koffi.load('kernel32.dll')
+  /* 抓帧要 gdi32：CreateCompatibleDC / CreateCompatibleBitmap / GetDIBits 都在里面。 */
+  const gdi32 = koffi.load('gdi32.dll')
   /* 回调原型必须先声明类型，koffi 才肯把 JS 函数传给 EnumWindows。 */
   koffi.proto('bool __stdcall enumProc(void *hwnd, intptr lParam)')
 
@@ -163,6 +220,24 @@ function lib(): Win32 {
     SetFocus: user32.func('void *__stdcall SetFocus(void *hwnd)') as never,
     GetFocus: user32.func('void *__stdcall GetFocus()') as never,
     GetCurrentThreadId: kernel32.func('uint32_t __stdcall GetCurrentThreadId()') as never,
+    /*
+     * 抓帧用的签名照抄探针（tmp-capture-png.cjs）里跑通的那一套：
+     * GetDC(0) 拿屏幕 DC 只为「创建兼容位图」，像素要从 GetDIBits 取 ——
+     * koffi 的 koffi.decode 不接受数字地址（实测报
+     * "TypeError: Unexpected Number value for variable, expected external or TypedArray"）。
+     */
+    GetDC: user32.func('void *__stdcall GetDC(void *hwnd)') as never,
+    ReleaseDC: user32.func('int __stdcall ReleaseDC(void *hwnd, void *hdc)') as never,
+    PrintWindow: user32.func('bool __stdcall PrintWindow(void *hwnd, void *hdc, uint32_t flags)') as never,
+    CreateCompatibleDC: gdi32.func('void *__stdcall CreateCompatibleDC(void *hdc)') as never,
+    CreateCompatibleBitmap: gdi32.func('void *__stdcall CreateCompatibleBitmap(void *hdc, int w, int h)') as never,
+    SelectObject: gdi32.func('void *__stdcall SelectObject(void *hdc, void *obj)') as never,
+    DeleteObject: gdi32.func('bool __stdcall DeleteObject(void *obj)') as never,
+    DeleteDC: gdi32.func('bool __stdcall DeleteDC(void *hdc)') as never,
+    GetDIBits:
+      gdi32.func(
+        'int __stdcall GetDIBits(void *hdc, void *bmp, uint32_t start, uint32_t lines, _Out_ uint8_t *bits, _Out_ uint8_t *info, uint32_t usage)',
+      ) as never,
   }
   return win32
 }
@@ -458,6 +533,140 @@ export function resizeEmbedded(childHwnd: number, rect: EmbedRect): boolean {
   } catch {
     return false
   }
+}
+
+/**
+ * 把已嵌入的子窗口藏起来（拖拽期间用）。
+ *
+ * 为什么不改成 0×0：改尺寸会让 scrcpy 收到 WM_SIZE 并重建渲染表面，
+ * 松手恢复时再重建一次 —— 比隐藏贵，而且中间会闪一下。
+ * SW_HIDE 只是把它从合成里摘掉，松手 ShowWindow 回来，画面还是原来那一帧。
+ *
+ * 验收看「事实」（IsWindowVisible）而不是 ShowWindow 的返回值：
+ * 后者返回的是「调用前是否可见」，不是「这次调用成功了没有」。
+ */
+export function hideEmbedded(childHwnd: number): boolean {
+  if (childHwnd === 0) return false
+  try {
+    const l = lib()
+    if (!l.IsWindow(childHwnd)) return false
+    l.ShowWindow(childHwnd, SW_HIDE)
+    return !l.IsWindowVisible(childHwnd)
+  } catch {
+    return false
+  }
+}
+
+/** 把 hideEmbedded 藏起来的子窗口显示回来（拖拽结束用）。 */
+export function showEmbedded(childHwnd: number): boolean {
+  if (childHwnd === 0) return false
+  try {
+    const l = lib()
+    if (!l.IsWindow(childHwnd)) return false
+    l.ShowWindow(childHwnd, SW_SHOW)
+    return l.IsWindowVisible(childHwnd)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 抓一帧子窗口的当前画面（拖拽冻结帧用）。
+ *
+ * ===== 为什么需要它 =====
+ * 拖拽期间把视频子窗口 SW_HIDE 掉能解决卡顿（DWM 不必重合成视频），
+ * 但宿主 BrowserWindow 会立刻重绘自己的 HTML —— 用户看到的是黑底 +
+ * 「正在等待设备画面出现」。所以要给宿主一张「冻住的画面」，让它盖住那块黑。
+ *
+ * ===== 为什么这张图要交给渲染层画，而不是用 Win32 覆盖层 =====
+ * 试过 STATIC + SS_BITMAP 的子窗口覆盖层：创建成功、IsWindowVisible=true、
+ * EnumChildWindows 里 z 序也确实提到了 SDL_app 之前 —— **但屏幕上一片黑**。
+ * 因为 Chromium 的内容由它自己的 Intermediate D3D Window（DirectComposition）合成，
+ * GDI 子窗口的 z 序管不到 DComp 视觉树。所以只把像素交回给渲染层。
+ *
+ * ===== 为什么用 PrintWindow(flags=2) 而不是 BitBlt =====
+ * 实测：BitBlt(GetDC(child)) / BitBlt(GetDC(host)) / PrintWindow(child, 0) 全部全黑，
+ * 只有 PrintWindow(child, PW_RENDERFULLCONTENT) 能拿到真实画面（336 个采样点
+ * black=0、distinct=244）。scrcpy 走 Direct3D，内容不在 GDI 表面里。
+ *
+ * 失败一律返回 null（降级成「拖拽时黑一下」，即这个改进之前的行为），
+ * 绝不抛错 —— 抓帧失败不该让投屏不可用。
+ */
+export function captureWindow(childHwnd: number): CapturedFrame | null {
+  if (childHwnd === 0) return null
+  try {
+    const l = lib()
+    if (!l.IsWindow(childHwnd)) return null
+    const rect = windowRectOf(childHwnd)
+    if (rect === null) return null
+    const width = rect.right - rect.left
+    const height = rect.bottom - rect.top
+    if (width <= 0 || height <= 0 || width > MAX_CAPTURE_SIDE || height > MAX_CAPTURE_SIDE) return null
+
+    /* 失败路径上 koffi 交回来的可能是 null，koffi.address 对 null 会抛 —— 统一收成 0。 */
+    const handleOf = (ptr: KoffiPtr): number => {
+      try {
+        return l.address(ptr)
+      } catch {
+        return 0
+      }
+    }
+    /* 屏幕 DC 只是「兼容位图的模板」，像素并不从它读（那样只会抓到桌面）。 */
+    const screenDc = l.GetDC(null)
+    if (handleOf(screenDc) === 0) return null
+    try {
+      const memDc = l.CreateCompatibleDC(screenDc)
+      if (handleOf(memDc) === 0) return null
+      try {
+        const bitmap = l.CreateCompatibleBitmap(screenDc, width, height)
+        if (handleOf(bitmap) === 0) return null
+        try {
+          const previous = l.SelectObject(memDc, bitmap)
+          try {
+            if (!l.PrintWindow(childHwnd, memDc, PW_RENDERFULLCONTENT)) return null
+            /*
+             * BITMAPINFOHEADER：40 字节、32 位、BI_RGB。
+             * biHeight 取**负的** —— 这样 GetDIBits 按顶朝下写，
+             * 正好是 nativeImage.createFromBitmap 要的方向（正的会得到上下颠倒的画面）。
+             */
+            const info = Buffer.alloc(BITMAPINFO_SIZE)
+            info.writeUInt32LE(BITMAPINFO_SIZE, 0)
+            info.writeInt32LE(width, 4)
+            info.writeInt32LE(-height, 8)
+            info.writeUInt16LE(1, 12)
+            info.writeUInt16LE(32, 14)
+            info.writeUInt32LE(BI_RGB, 16)
+            const pixels = Buffer.alloc(width * height * 4)
+            const lines = l.GetDIBits(memDc, bitmap, 0, height, pixels, info, DIB_RGB_COLORS)
+            if (lines !== height) return null
+            /* 全黑说明这一帧没抓到（个别 GPU/驱动下 PrintWindow 会给空图），
+             * 拿它当冻结帧等于把「黑一下」换成了「一直黑」，宁可降级。 */
+            if (isBlankBitmap(pixels)) return null
+            return { width, height, bitmap: pixels }
+          } finally {
+            l.SelectObject(memDc, previous)
+          }
+        } finally {
+          l.DeleteObject(bitmap)
+        }
+      } finally {
+        l.DeleteDC(memDc)
+      }
+    } finally {
+      l.ReleaseDC(null, screenDc)
+    }
+  } catch {
+    return null
+  }
+}
+
+/** 位图是不是全黑（抽样判断，步长按像素对齐，避免逐像素扫 80 万个点）。 */
+function isBlankBitmap(bitmap: Buffer): boolean {
+  const step = Math.max(4, Math.floor(bitmap.length / 4096 / 4) * 4)
+  for (let offset = 0; offset + 3 < bitmap.length; offset += step) {
+    if (bitmap[offset] !== 0 || bitmap[offset + 1] !== 0 || bitmap[offset + 2] !== 0) return false
+  }
+  return true
 }
 
 /**

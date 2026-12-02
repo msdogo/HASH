@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { MirrorSidebar } from './MirrorSidebar'
 import { errorText, t, tf } from '@shared/i18n'
 import type { DeviceKey } from '@shared/device-key'
-import type { MirrorEvent } from '@shared/mirror'
+import type { MirrorDragFrame, MirrorEvent } from '@shared/mirror'
 import { WindowControls } from './WindowControls'
 import { useDeviceStore } from '@/store/deviceStore'
 import { deviceLabel } from '@shared/device-view'
@@ -67,6 +67,18 @@ export function MirrorWindow(props: MirrorWindowProps = {}) {
   const [rotating, setRotating] = useState(false)
   const [notice, setNotice] = useState('')
   const [ready, setReady] = useState(false)
+  /**
+   * 拖拽冻结帧（data URL；空串 = 没有冻结）。
+   *
+   * 拖动顶栏时主进程会把视频子窗口藏起来（否则 DWM 每移动 1px 都要重合成
+   * 一遍持续刷新的视频，那就是「拖顶栏卡顿」）。藏起来之后露出的是这块
+   * bg-neutral-900 的空画布 + 下面那行「正在等待设备画面出现」——
+   * 用户看到的就是拖一下黑一下。主进程在隐藏前抓一帧发过来，这里画上去盖住。
+   *
+   * 注意它**不是**状态机的一部分：来一帧就换一帧，解冻（空串）就撤掉，
+   * 不需要跟 ready/notice 联动。
+   */
+  const [dragFrame, setDragFrame] = useState('')
 
   /*
    * 会话状态：主进程推 started/exited/failed。
@@ -88,6 +100,21 @@ export function MirrorWindow(props: MirrorWindowProps = {}) {
     })
     return off
   }, [serial])
+
+  /*
+   * 拖拽冻结帧：主进程推、这里只负责显示与撤销。
+   *
+   * 与 onChanged 分开两条订阅是刻意的 —— 那条是会话生死事件（低频、语义稳定），
+   * 这条是画面数据（每次拖拽两帧：进一帧、出一帧空串）。混在一条通道里
+   * 会让会话表的处理逻辑莫名其妙地收到几百 KB 的字符串。
+   */
+  useEffect(() => {
+    if (!window.api?.mirror) return
+    const off = window.api.mirror.onDragFrame((frame: MirrorDragFrame) => {
+      setDragFrame(frame.dataUrl)
+    })
+    return off
+  }, [])
 
   /*
    * 补一次「会话已经开起来了」的事实核对。
@@ -252,10 +279,35 @@ export function MirrorWindow(props: MirrorWindowProps = {}) {
           * 「贴在一张白纸上」，深色才是视频播放器该有的样子。
           * 顶栏与侧栏跟主应用统一，这一块刻意不跟 —— 理由是用途不同，不是遗漏。
           */}
-        <div className="relative min-w-0 flex-1 bg-neutral-900">
-          <p className="absolute inset-x-0 top-1/2 -translate-y-1/2 px-6 text-center text-xs leading-relaxed text-neutral-500">
-            {notice !== '' ? notice : ready ? t('mirror.waiting') : t('mirror.opening')}
-          </p>
+        <div className="relative min-w-0 flex-1 overflow-hidden bg-neutral-900">
+          {/*
+            * 冻结帧：拖拽期间视频子窗口被隐藏，这块地方会露出黑底 + 下面那行提示。
+            * 主进程在隐藏**之前**抓了一帧真实画面，这里铺上去。
+            *
+            * object-contain 而不是 cover：scrcpy 的画面按宽高比居中、四周留黑边
+            * （与 fitRect 的口径一致），用 cover 会在拖拽的那一瞬间把画面裁边，
+            * 松手后又变回来 —— 那一下比黑屏更像「坏了」。
+            *
+            * 尺寸用绝对定位铺满整块画面区（不是按视频比例摆），因为这块区域就是
+            * 主进程算 fitRect 的依据：留黑边的地方本来就该是黑的。
+            */}
+          {dragFrame !== '' && (
+            <img
+              src={dragFrame}
+              alt=""
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 h-full w-full object-contain"
+            />
+          )}
+          {/*
+            * 提示文字只在没冻结时显示：冻结帧已经把这块地方盖住了，但
+            * object-contain 的留黑边区域盖不严 —— 文字会从黑边里透出来。
+            */}
+          {dragFrame === '' && (
+            <p className="absolute inset-x-0 top-1/2 -translate-y-1/2 px-6 text-center text-xs leading-relaxed text-neutral-500">
+              {notice !== '' ? notice : ready ? t('mirror.waiting') : t('mirror.opening')}
+            </p>
+          )}
         </div>
         <MirrorSidebar
           onPress={(key) => { void press(key) }}

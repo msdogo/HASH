@@ -210,6 +210,19 @@ export const CH = {
   MIRROR_LIST: 'mirror:list',
   /** event（主进程 → 渲染层）：会话开始 / 退出 / 失败。 */
   MIRROR_CHANGED: 'mirror:changed',
+  /**
+   * event（主进程 → 渲染层）：拖拽期间的冻结帧。
+   *
+   * 拖动顶栏时主进程会把视频子窗口 SW_HIDE 掉（那是卡顿的根因：DWM 每移动 1px
+   * 都要重合成一遍持续刷新的视频）。但藏起来之后宿主的 HTML 会露出来 ——
+   * 黑底 + 「正在等待设备画面出现」。所以进拖拽前先抓一帧交给渲染层盖住那块，
+   * 松手时再清掉。
+   *
+   * 为什么不复用 MIRROR_CHANGED：那条通道的载荷是会话生死事件（MirrorEvent），
+   * 渲染层对它做的处理是「更新会话表/报错」。把每帧画面混进去，等于让一个
+   * 语义稳定的事件流变成高频视频流。
+   */
+  MIRROR_DRAG_FRAME: 'mirror:drag-frame',
 } as const
 
 export type Channel = (typeof CH)[keyof typeof CH]
@@ -292,6 +305,7 @@ export const EVENT_CHANNELS = [
   CH.APPS_INSTALL_PROGRESS,
   CH.WINDOW_MAXIMIZED_CHANGED,
   CH.MIRROR_CHANGED,
+  CH.MIRROR_DRAG_FRAME,
 ] as const
 
 export function isInvokeChannel(channel: string): boolean {

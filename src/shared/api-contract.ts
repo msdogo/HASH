@@ -8,7 +8,7 @@ import type { SettingsData } from './settings'
 import type { CaptureResult, RecordStarted } from './capture'
 import type { AppDetail, AppEntry, InstallProgress } from './apps'
 import { DEVICE_KEYS } from './device-key'
-import type { MirrorEvent, MirrorSession, ScreenSize } from './mirror'
+import type { MirrorDragFrame, MirrorEvent, MirrorSession, ScreenSize } from './mirror'
 
 /**
  * IPC API 契约的【单一事实源】（审查轮 1 / I3、I4）。
@@ -777,6 +777,13 @@ export interface DshApi {
     resetSize(payload: MirrorStopInput): Promise<IpcResult<void>>
     /** 订阅会话变化；返回退订函数。 */
     onChanged(callback: (event: MirrorEvent) => void): Unsubscribe
+    /**
+     * 订阅「拖拽冻结帧」；返回退订函数。
+     *
+     * 拖动顶栏期间视频子窗口被隐藏，渲染层用这一帧画面盖住露出来的黑底。
+     * dataUrl 为空串表示解冻（松手了）。
+     */
+    onDragFrame(callback: (frame: MirrorDragFrame) => void): Unsubscribe
   }
 }
 
