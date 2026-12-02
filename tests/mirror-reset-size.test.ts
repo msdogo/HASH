@@ -3,7 +3,9 @@ import {
   DEFAULT_MAX_SIZE,
   SIDEBAR_WIDTH,
   HEADER_HEIGHT,
+  availableRect,
   fitRect,
+  resetContentSize,
   videoSizeFor,
   windowFitSize,
 } from '../src/shared/mirror'
@@ -88,3 +90,74 @@ describe('重置窗口大小的算式', () => {
     expect(at2x.width).toBe(200 + SIDEBAR_WIDTH)
   })
 })
+
+/*
+ * 重置改成「按当前画面现场重算」之后的算式门禁。
+ *
+ * 与上面几例的区别：这里直接调 resetContentSize（resetSize 真正用的那个函数），
+ * 而不是照抄一遍 videoSizeFor + windowFitSize —— 抄一遍的话，函数改了用例不会红，
+ * 门禁就名存实亡。
+ */
+describe('resetContentSize：重置时按当前画面重算', () => {
+  const workArea = { width: 1920, height: 1040 }
+
+  it('刚好装下画面：可用区等于视频尺寸，fitRect 无黑边', () => {
+    const size = resetContentSize(400, 400, 1, workArea)
+    expect(size.width).toBe(400 + SIDEBAR_WIDTH)
+    expect(size.height).toBe(400 + HEADER_HEIGHT)
+    const available = availableRect(size, 1)
+    const rect = fitRect(available, 400, 400)
+    expect(rect.width).toBe(400)
+    expect(rect.height).toBe(400)
+    expect(rect.x).toBe(0)
+    expect(rect.y).toBe(HEADER_HEIGHT)
+  })
+
+  it('横向画面得到横向窗口，纵向画面得到纵向窗口（转屏后不沿用旧形状）', () => {
+    const landscape = resetContentSize(2400, 1080, 1, workArea)
+    const portrait = resetContentSize(1080, 2400, 1, workArea)
+    expect(landscape.width).toBeGreaterThan(landscape.height)
+    expect(portrait.height).toBeGreaterThan(portrait.width)
+  })
+
+  it('屏幕装不下时等比缩小：比例不变，所以缩完仍然没有黑边', () => {
+    const small = { width: 1200, height: 700 }
+    const size = resetContentSize(2400, 1200, 1, small)
+    expect(size.width).toBeLessThanOrEqual(small.width)
+    expect(size.height).toBeLessThanOrEqual(small.height)
+    const rect = fitRect(availableRect(size, 1), 2400, 1200)
+    /*
+     * 缩完之后比例不变，所以只剩取整抖动：clampToWorkArea 用 Math.round 收窄，
+     * 宽或高会多出几个 DIP。这里按 2% 判，不用固定像素 —— 2400 宽的画面缩到
+     * 1200 窗口时会抖出 8px，而用户报的黑块是几百 px，两者不是一回事。
+     */
+    const slackW = Math.max(2, Math.round((size.width - SIDEBAR_WIDTH) * 0.02))
+    const slackH = Math.max(2, Math.round((size.height - HEADER_HEIGHT) * 0.02))
+    expect(Math.abs(rect.width - (size.width - SIDEBAR_WIDTH))).toBeLessThanOrEqual(slackW)
+    expect(Math.abs(rect.height - (size.height - HEADER_HEIGHT))).toBeLessThanOrEqual(slackH)
+  })
+
+  it('算上窗口隐形边框：外框不超出可用区域', () => {
+    const frame = { width: 16, height: 16 }
+    const size = resetContentSize(1920, 1080, 1, workArea, frame)
+    expect(size.width + frame.width).toBeLessThanOrEqual(workArea.width)
+    expect(size.height + frame.height).toBeLessThanOrEqual(workArea.height)
+  })
+
+  it('高 DPI 按 scaleFactor 折算（2x 屏幕上物理像素只需要一半的 DIP）', () => {
+    const at1x = resetContentSize(400, 400, 1, workArea)
+    const at2x = resetContentSize(400, 400, 2, workArea)
+    expect(at2x.width).toBe(200 + SIDEBAR_WIDTH)
+    expect(at2x.height).toBe(200 + HEADER_HEIGHT)
+    expect(at1x.width).toBeGreaterThan(at2x.width)
+  })
+
+  it('档位比例沿用 windowFitSize 的口径（只缩画面，顶栏侧边栏不缩）', () => {
+    const full = resetContentSize(400, 400, 1, workArea, { width: 0, height: 0 }, 900, 1)
+    const half = resetContentSize(400, 400, 1, workArea, { width: 0, height: 0 }, 900, 0.5)
+    expect(half.width).toBe(200 + SIDEBAR_WIDTH)
+    expect(half.height).toBe(200 + HEADER_HEIGHT)
+    expect(full.width).toBeGreaterThan(half.width)
+  })
+})
+

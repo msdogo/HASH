@@ -3,7 +3,10 @@ import { readFileSync } from 'node:fs'
 import path from 'node:path'
 
 /*
- * 「重置窗口大小」= 恢复**投屏成功那一刻实测到**的内容区尺寸。
+ * 「重置窗口大小」= 按**当前画面**重算内容区尺寸，让宽高刚好撑满、不留黑边。
+ *
+ * 历史：旧实现恢复「投屏成功那一刻实测到」的尺寸。它只在画面比例没变过时才对 ——
+ * 设备转过屏或开窗用了记忆值，记录值就是旧比例，用户看到「点了重置，黑块还在」。
  *
  * ===== 为什么是源码静态门禁 =====
  * 缺陷现场：竖屏 MI 6 打开投屏，窗口实测 539×900；点重置后变成 523×900，
@@ -75,8 +78,16 @@ describe('重置窗口大小恢复投屏成功时的尺寸', () => {
     expect(record).toBeGreaterThan(setFitted)
   })
 
-  it('resetSize 首选记录值，重算只作回退', () => {
+  it('resetSize 按当前画面重算（记录值只作量不到画面时的回退）', () => {
     expect(resetBlock).not.toBe('')
+    /*
+     * 主路径必须是「取当前画面 → 重算」，不能再直接 setContentSize(记录值)：
+     * 那条路径正是用户报的黑块来源（记录值是转屏前/记忆值时的旧比例）。
+     */
+    expect(resetBlock).toContain('const video = currentVideo()')
+    expect(resetBlock).toContain('fitToVideo(video)')
+    expect(resetBlock).toContain('resetContentSize(')
+    // 记录值只剩下「连画面都量不到」的那条兜底分支
     expect(resetBlock).toContain('setContentSize(entry.defaultSize.width, entry.defaultSize.height)')
     /*
      * 回退函数只能有**一个**调用点，且在 defaultSize === null 的分支里。
@@ -85,6 +96,30 @@ describe('重置窗口大小恢复投屏成功时的尺寸', () => {
     const fallbackCalls = resetBlock.split('fallbackSize()').length - 1
     expect(fallbackCalls).toBe(1) // 只有 defaultSize === null 那一处调用
     expect(resetBlock).toContain('if (entry.defaultSize === null) fallbackSize()')
+  })
+
+  it('重算优先用 entry.video（与 liveVideo 同源），其次子窗口实测，最后会话屏参', () => {
+    /*
+     * 三级回退的顺序是行为的一部分：反过来（先量子窗口）在转屏那一瞬间会拿到
+     * 旧的子窗口尺寸，重置又把画面按旧比例摆回去 —— 黑块复发。
+     */
+    const order = [
+      resetBlock.indexOf('entry.video !== null'),
+      resetBlock.indexOf('windowRectOf(entry.embedded.childHwnd)'),
+      resetBlock.indexOf('videoSizeFor(entry.session.screen'),
+    ]
+    expect(order[0]).toBeGreaterThan(-1)
+    expect(order[1]).toBeGreaterThan(order[0])
+    expect(order[2]).toBeGreaterThan(order[1])
+  })
+
+  it('重算后把窗口挪回屏幕内（否则缩小的窗口可能整块落在屏幕外）', () => {
+    expect(resetBlock).toContain('clampWindowPosition(')
+    expect(resetBlock).toContain('setPosition(')
+    // 位置夹取必须在 setContentSize 之后，否则夹的是旧尺寸的位置
+    expect(resetBlock.indexOf('clampWindowPosition(')).toBeGreaterThan(
+      resetBlock.indexOf('setContentSize(size.width, size.height)'),
+    )
   })
 
   it('最大化/全屏状态下先还原（否则 setContentSize 是空操作）', () => {

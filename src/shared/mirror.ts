@@ -448,6 +448,39 @@ export function clampToWorkArea(
 }
 
 /**
+ * 「重新计算画面尺寸」：按**当前画面**算出刚好装下它的内容区尺寸（DIP）。
+ *
+ * ===== 为什么不能沿用开窗时记下的 defaultSize（用户报的缺陷）=====
+ * defaultSize 记的是「投屏成功那一刻」的内容区尺寸。它能消黑边的前提是
+ * **画面比例从此没变过**；一旦设备中途转过屏、或开窗时用的是记忆值，
+ * 记录值就是旧比例 —— setContentSize 之后 fitRect 只能按比例居中，
+ * 于是在上下或左右留下大块黑带，用户看到的就是「点了重置，黑块还在」。
+ *
+ * 所以重置改成现场重算：当前画面比例 → windowFitSize → clampToWorkArea。
+ * 结果就是「宽高刚好撑满、零黑边」；屏幕装不下时按比例缩，
+ * 比例不变，所以缩完仍然没有黑边。
+ *
+ * @param videoWidth  当前画面的物理像素宽（scrcpy 子窗口实测或会话屏参推算）
+ * @param videoHeight 当前画面的物理像素高
+ * @param workArea    屏幕可用区域（DIP，Electron Display.workAreaSize 就是这个口径）
+ * @param frame       窗口边框额外占的宽高（DIP）：无边框窗口也有一圈隐形缩放边框
+ * @param maxHeight   窗口高度上限（DIP），防止 4K 设备把窗口撑出屏幕
+ * @param ratio       设置页的「投屏窗口大小」档位（1 = 原始大小）
+ */
+export function resetContentSize(
+  videoWidth: number,
+  videoHeight: number,
+  scaleFactor: number,
+  workArea: { width: number; height: number },
+  frame: { width: number; height: number } = { width: 0, height: 0 },
+  maxHeight = DEFAULT_WINDOW_MAX_HEIGHT,
+  ratio = 1,
+): { width: number; height: number } {
+  const wanted = windowFitSize(videoWidth, videoHeight, scaleFactor, maxHeight, ratio)
+  return clampToWorkArea(wanted, workArea, frame)
+}
+
+/**
  * 把窗口挪回屏幕可用区域内（DIP）。
  *
  * ===== 为什么夹了尺寸还得夹位置（真机截图暴露的）=====
