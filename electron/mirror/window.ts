@@ -15,6 +15,7 @@ import {
   sameOrientation,
   MIRROR_SIZE_MEMORY_DEBOUNCE_MS,
   orientationOf,
+  resetContentSize,
   sameRect,
   videoSizeFor,
   windowFitSize,
@@ -121,6 +122,14 @@ interface Entry {
    * （此时 resetSize 回退到旧算式）。
    */
   defaultSize: { width: number; height: number } | null
+  /**
+   * 当前画面的物理像素尺寸（scrcpy 子窗口的实测值）。
+   *
+   * 「重新计算画面尺寸」要按**当前**比例重算，而 defaultSize 记的是
+   * 「投屏成功那一刻」的比例 —— 设备转过屏之后两者就不一致了。
+   * 只在 liveVideo 被赋值的同一处写入，不另开数据源，避免两处口径漂移。
+   */
+  video: { width: number; height: number } | null
   cleanup: Array<() => void>
 }
 
@@ -303,7 +312,14 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
         event.preventDefault()
       })
 
-      const entry: Entry = { win, session, embedded: null, defaultSize: null, cleanup: [] }
+      const entry: Entry = {
+        win,
+        session,
+        embedded: null,
+        defaultSize: null,
+        video: null,
+        cleanup: [],
+      }
       entries.set(session.serial, entry)
 
       deps.loadView(win, '#/mirror/' + encodeURIComponent(session.serial))
@@ -752,6 +768,15 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
          * 重算会把那 16px 摊成上下黑边（0.11.14 修过的缺陷，不能退回去）。
          */
         entry.defaultSize = autoDefaultSize ?? { width: defaultWidth, height: defaultHeight }
+        /*
+         * 同时记下此刻画面的**物理像素**尺寸：「重新计算画面尺寸」按它算比例。
+         * 与 liveVideo 同源（measureStableVideoRect 的实测值），不是另算一份 ——
+         * 另算一份就会出现「重置后黑边回来了」这类两处口径不一致的老问题。
+         */
+        entry.video =
+          liveVideo.width > 0 && liveVideo.height > 0
+            ? { width: liveVideo.width, height: liveVideo.height }
+            : null
 
         /*
          * 转屏跟随：每 1.5 秒问一句设备「你现在是横的还是竖的」。
@@ -794,6 +819,8 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
               // 先改宽高比：setContentSize 会同步触发 onResize，那一刻必须已是新比例
               liveVideo.width = nextVideo.width
               liveVideo.height = nextVideo.height
+              // 重置要按转屏**之后**的比例算，所以这里必须同步
+              entry.video = { width: nextVideo.width, height: nextVideo.height }
               /*
                * 最大化/全屏时 setContentSize 是空操作，但子窗口的矩形仍要重算 ——
                * 所以只把「改窗口尺寸」这一步跳过，画面依旧跟着新比例居中。
@@ -951,31 +978,74 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
       if (entry === undefined || entry.win.isDestroyed()) return
 
       /*
-       * 恢复的是「投屏成功那一刻」记下的内容区尺寸，不再拿 session.screen 重算。
+       * 点「重置窗口大小」= 按**当前画面**重算尺寸，让宽高正好撑满、不留黑边。
        *
-       * ===== 为什么不再重算（用户报的缺陷：点重置后画面上下各多一条黑边）=====
-       * 旧实现用 videoSizeFor(entry.session.screen, DEFAULT_MAX_SIZE) → windowFitSize
-       * 重算，看着与 open() 是同一套算式，其实不是：
-       *   - open() 的最终尺寸来自 measureStableVideoRect 量到的**实测**视频尺寸；
-       *   - 重算用的是会话探测到的屏幕尺寸按 --max-size 折算的**推算**值。
-       * 竖屏 MI 6 上两者差 16px（实测 539×900 vs 推算 523×900），
-       * 而 fitRect 会把这 16px 的缺口摊成上下各 17px 的黑带 —— 正是用户截图里的样子。
-       * 记住实测值，重置就不会再和真实窗口对不上。
+       * ===== 为什么不再恢复开窗时的记录值（用户报的缺陷）=====
+       * 旧实现恢复 entry.defaultSize（投屏成功那一刻实测的内容区尺寸）。它只在
+       * 「画面比例从此没变过」时才消黑边；一旦设备中途转过屏、或开窗时用的是记忆值，
+       * 记录值就是旧比例 —— fitRect 只能按新比例居中，于是上下或左右留下大块黑带，
+       * 用户看到的就是「点了重置，黑块还在」（他在截图里用黄色方框标出来的那两块）。
        *
-       * 已知取舍（写在明处）：设备中途转屏后点重置，回到的是**转屏那一刻**记下的
-       * 形状 —— 不是「打开时」的。因为转屏跟随（见 open() 里的 orientationTimer）
-       * 会同时更新 defaultSize 与 session.screen，两处口径始终一致。
+       * 新实现现场重算：当前画面比例 → windowFitSize → clampToWorkArea。屏幕装不下时
+       * 按比例缩，比例不变，于是缩完仍然没有黑边。
        */
-      const fallbackSize = (): void => {
-        const video = videoSizeFor(entry.session.screen, DEFAULT_MAX_SIZE)
-        const size = windowFitSize(
+      /**
+       * 当前画面的物理像素尺寸。三级回退，越靠前越准：
+       *   1. entry.video —— 与 liveVideo 同源（open() 实测值 / 转屏后同步），首选；
+       *   2. 子窗口实测 —— 兜住「entry.video 还没写」的极短窗口期；
+       *   3. 会话屏参折算 —— 连子窗口都没有（嵌入失败）时的最后手段。
+       * 与下面摆子窗口那段用同一套口径，两处不能各算一套（否则黑边又回来）。
+       */
+      const currentVideo = (): { width: number; height: number } | null => {
+        if (entry.video !== null && entry.video.width > 0 && entry.video.height > 0) {
+          return entry.video
+        }
+        if (entry.embedded !== null) {
+          const rect = windowRectOf(entry.embedded.childHwnd)
+          if (rect !== null) {
+            const width = rect.right - rect.left
+            const height = rect.bottom - rect.top
+            if (width > 0 && height > 0) return { width, height }
+          }
+        }
+        const guessed = videoSizeFor(entry.session.screen, DEFAULT_MAX_SIZE)
+        return guessed.width > 0 && guessed.height > 0 ? guessed : null
+      }
+
+      /**
+       * 按给定画面尺寸把窗口内容区设成「刚好装下它」，并把窗口挪回屏幕内。
+       *
+       * 顺序：先 setContentSize 再摆子窗口（见下方注释），位置最后夹 —— 位置不影响
+       * 比例，所以夹完不会重新引入黑边。
+       */
+      const fitToVideo = (video: { width: number; height: number }): void => {
+        const display = screen.getDisplayMatching(entry.win.getBounds())
+        const frame = measuredFrame(entry.win)
+        const size = resetContentSize(
           video.width,
           video.height,
-          screen.getDisplayMatching(entry.win.getBounds()).scaleFactor,
+          display.scaleFactor,
+          display.workAreaSize,
+          frame,
           DEFAULT_WINDOW_MAX_HEIGHT,
           windowRatio(),
         )
         entry.win.setContentSize(size.width, size.height)
+        /*
+         * 窗口缩小后左上角没动，可能整块落在屏幕外（用户把它拖到右下角再点重置）。
+         * 只挪位置不动尺寸，所以不会破坏上面算好的比例。
+         */
+        const bounds = entry.win.getBounds()
+        const position = clampWindowPosition(bounds, display.workArea, frame)
+        if (position.x !== bounds.x || position.y !== bounds.y) {
+          entry.win.setPosition(position.x, position.y)
+        }
+      }
+
+      // 嵌入还没走完就点了重置（defaultSize 仍为 null）时，只能按会话屏参推算
+      const fallbackSize = (): void => {
+        const video = videoSizeFor(entry.session.screen, DEFAULT_MAX_SIZE)
+        fitToVideo({ width: video.width, height: video.height })
       }
 
       /*
@@ -995,9 +1065,20 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
       if (entry.win.isFullScreen()) entry.win.setFullScreen(false)
       if (entry.win.isMaximized()) entry.win.unmaximize()
 
-      // defaultSize 为 null 只出现在「嵌入还没走完就点了重置」，此时退回旧算式
+      // defaultSize 为 null 只出现在「嵌入还没走完就点了重置」，此时退回推算尺寸
       if (entry.defaultSize === null) fallbackSize()
-      else entry.win.setContentSize(entry.defaultSize.width, entry.defaultSize.height)
+      else {
+        const video = currentVideo()
+        if (video === null) {
+          /*
+           * 三级回退都量不到画面（极罕见：设备刚拔、嵌入已失效）。没有比例可依据，
+           * 只能用开窗时记下的形状兜底 —— 总比窗口原地不动、让用户以为按钮坏了强。
+           */
+          entry.win.setContentSize(entry.defaultSize.width, entry.defaultSize.height)
+        } else {
+          fitToVideo(video)
+        }
+      }
 
       /*
        * 嵌入的子窗口不会跟着窗口自己变 —— 必须显式 MoveWindow。

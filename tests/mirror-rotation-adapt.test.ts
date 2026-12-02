@@ -321,7 +321,14 @@ describe('投屏窗口大小的档位接到了尺寸上（源码门禁）', () =
 
   it('五处算窗口尺寸的地方都传了档位比例（漏一处就会有一处按 100% 算）', () => {
     const source = readFileSync(join(process.cwd(), 'electron', 'mirror', 'window.ts'), 'utf8')
-    const calls = source.split('windowFitSize(').length - 1
+    /*
+     * 两个入口都算「算窗口尺寸」：windowFitSize 是底式，resetContentSize 把
+     * 它和 clampToWorkArea 合成「重置」那一步。重置改成走 resetContentSize 之后
+     * 原来那个 windowFitSize 调用点就搬到这里了 —— 断言要把两者一起数，
+     * 否则会误报成「漏传了一处档位」。
+     */
+    const calls =
+      source.split('windowFitSize(').length - 1 + source.split('resetContentSize(').length - 1
     const withRatio = source.split('windowRatio()').length - 1
     // 5 个调用点 + 1 处 windowRatio 定义内部不需要传 → 调用点数应等于传参次数
     expect(calls).toBe(5)
