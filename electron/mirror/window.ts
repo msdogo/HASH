@@ -1,4 +1,4 @@
-import { BrowserWindow, screen } from 'electron'
+import { BrowserWindow, nativeImage, screen } from 'electron'
 import type { MirrorSession } from '../../src/shared/mirror'
 import {
   DEFAULT_MAX_SIZE,
@@ -25,17 +25,21 @@ import {
   type ScreenSize,
 } from '../../src/shared/mirror'
 import {
+  captureWindow,
   clearHostTopmost,
   embedWindow,
   findWindowByTitle,
   focusEmbedded,
+  hideEmbedded,
   isEmbeddedOnTop,
   raiseEmbedded,
   resizeEmbedded,
+  showEmbedded,
   visibleChildHandles,
   windowRectOf,
   type EmbeddedWindow,
 } from './embed'
+import { CH } from '../ipc/channels'
 
 /**
  * 投屏窗口（每台设备一个）。
@@ -472,6 +476,107 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
          */
         let animating = false
         /*
+         * 拖拽期间把画面藏起来（解决「拖动顶栏卡顿」）。
+         *
+         * 拖拽走的是 Windows 原生 modal move loop —— 期间 Electron **根本不派发**
+         * 'resize'，所以下面 onResize / 看门狗 / focusEmbedded 都不在拖拽路径上。
+         * 实测（Win32 探针）：拖动时消息循环 p50 0.9ms、窗口与光标零滞后、
+         * MoveWindow 本身只要 1.5ms —— 慢的只有 DWM 合成：宿主每移动 1px，
+         * 都要把「宿主窗口 + 一个持续刷新中的视频子窗口」重新合成一遍。
+         *
+         * 所以让移动的只剩一个空壳窗口：进入拖拽就 SW_HIDE 画面，松手 SW_SHOW 回来
+         * （那一帧还在，不重建渲染表面，不会闪）。
+         *
+         * 用系统消息判定而不是「N 毫秒没有 resize 就当拖完了」：WM_ENTERSIZEMOVE /
+         * WM_EXITSIZEMOVE 就是按下列标题栏与松手的那一刻，比任何超时猜测都准，
+         * 也不用去排除补间（animating）与程序性改尺寸（programmaticSizeUntil）。
+         */
+        let dragFrozen = false
+        /*
+         * 拖拽期间给渲染层一张「冻住的画面」。
+         *
+         * 藏起视频子窗口之后露出的是宿主自己的 HTML（bg-neutral-900 空画布 +
+         * 「正在等待设备画面出现」），用户看到的就是拖一下黑一下。所以进拖拽那一刻
+         * 先抓一帧交给渲染层，用 <img> 盖住那块地方。
+         *
+         * 顺序必须是「先抓帧、再隐藏」：反过来的话 PrintWindow 抓到的是隐藏后的
+         * 空窗口（实测全黑），冻结帧本身就是黑的，等于没修。
+         *
+         * payload 用 JPEG data URL 而不是位图 Buffer：走 IPC 要序列化，
+         * 一帧 1344x605 的 PNG 有几 MB，JPEG 质量 80 只有几十 KB。
+         */
+        const sendDragFrame = (): void => {
+          const frame = captureWindow(childHwnd)
+          if (frame === null) return
+          /*
+           * 位图是顶朝下的 32 位 BGRA —— 正是 createFromBitmap 要的布局，
+           * 所以 scaleFactor 传 1（像素即 DIP），尺寸就是子窗口的物理像素。
+           */
+          const image = nativeImage.createFromBitmap(frame.bitmap, {
+            width: frame.width,
+            height: frame.height,
+            scaleFactor: 1,
+          })
+          if (image.isEmpty()) return
+          /*
+           * 手动拼 data URL 而不是 image.toDataURL()：后者只出 PNG，
+           * 而一帧 1344x605 的 PNG 有几 MB —— 走 IPC 序列化要几十毫秒，
+           * 正好卡在用户手指刚按下、窗口还没开始动的那一瞬间。
+           * toJPEG(80) 只有 60~120KB，且这张图只显示一次，不需要无损。
+           */
+          win.webContents.send(CH.MIRROR_DRAG_FRAME, {
+            dataUrl: 'data:image/jpeg;base64,' + image.toJPEG(80).toString('base64'),
+          })
+        }
+        const onEnterSizeMove = (): void => {
+          if (win.isDestroyed() || dragFrozen) return
+          dragFrozen = true
+          sendDragFrame()
+          hideEmbedded(childHwnd)
+        }
+        const onExitSizeMove = (): void => {
+          if (!dragFrozen) return
+          dragFrozen = false
+          if (win.isDestroyed()) return
+          showEmbedded(childHwnd)
+          /*
+           * 解冻：先把冻结帧撤掉，再（下面的）resize/raise。
+           *
+           * 顺序无所谓「画面会不会黑一帧」—— 视频子窗口在上一行已经显示出来了，
+           * 它永远画在渲染层之上，冻结帧撤掉的那一刻被它盖住，看不到闪烁。
+           * 但必须**在**这一帧内撤掉，否则 GIF 一样的静态图会一直盖在真画面上。
+           */
+          win.webContents.send(CH.MIRROR_DRAG_FRAME, { dataUrl: '' })
+          /*
+           * 松手后照常摆一次几何并重新提层。
+           *
+           * 拖拽只改位置不改客户区大小，但期间 scrcpy 可能自己改过子窗口尺寸
+           * （设备转屏），而隐藏期间 resizeEmbedded 的效果看不出来 —— 这里统一按
+           * 当前比例重摆一次，顺便把 z 序与宿主置顶位收拾干净。
+           */
+          resizeEmbedded(childHwnd, fitRect(hostArea(win), liveVideo.width, liveVideo.height))
+          raiseEmbedded(hostHwnd, childHwnd)
+          clearHostTopmost(hostHwnd)
+        }
+        win.hookWindowMessage(WM_ENTERSIZEMOVE, onEnterSizeMove)
+        win.hookWindowMessage(WM_EXITSIZEMOVE, onExitSizeMove)
+        entry.cleanup.push(() => {
+          /*
+           * 兜底：拖拽中途关窗/解嵌时，子窗口还停在隐藏状态。
+           * 窗口没了就无所谓，还在就必须显式 ShowWindow —— 否则用户再打开看到的是
+           * 一个永远黑着的投屏窗口（SW_HIDE 是粘住的）。
+           */
+          if (!win.isDestroyed()) {
+            win.unhookWindowMessage(WM_ENTERSIZEMOVE)
+            win.unhookWindowMessage(WM_EXITSIZEMOVE)
+            if (dragFrozen) showEmbedded(childHwnd)
+            /* 窗口还在但拖拽中途被解嵌时，冻结帧也得撤掉 —— 否则那张静态图
+             * 会一直挂在渲染层上，用户以为投屏卡死在那一帧。 */
+            win.webContents.send(CH.MIRROR_DRAG_FRAME, { dataUrl: '' })
+          }
+          dragFrozen = false
+        })
+        /*
          * 把键盘焦点交给 scrcpy。
          *
          * 不交的话 Ctrl+V / Ctrl+C / Ctrl+A 全落到 Chromium 渲染层上，
@@ -590,6 +695,11 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
           if (win.isDestroyed()) return
           // 补间期间几何由动画负责，别跟它抢（详见 animating 的声明处）
           if (animating) return
+          /*
+           * 拖拽期间画面是藏着的（dragFrozen，见其声明处）：
+           * 这时既不该提层，也不该按「应有矩形」去摆一个看不见的窗口。
+           */
+          if (dragFrozen) return
           if (needsRaise(visibleChildHandles(hostHwnd), childHwnd)) {
             raiseEmbedded(hostHwnd, childHwnd)
           }
@@ -923,6 +1033,15 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
  * 只会多读几次窗口样式。
  */
 const ZORDER_WATCHDOG_MS = 500
+
+/**
+ * 拖拽（Windows 原生 move loop）的进出消息号，winuser.h 原值。
+ *
+ * WM_ENTERSIZEMOVE / WM_EXITSIZEMOVE 覆盖两种自然操作：拖标题栏移动、拖边缘缩放。
+ * 两者都会让 DWM 反复重合成「宿主 + 视频子窗口」，也正是「拖动顶栏卡顿」的成因。
+ */
+const WM_ENTERSIZEMOVE = 0x0231
+const WM_EXITSIZEMOVE = 0x0232
 
 /**
  * 转屏跟随的轮询周期（毫秒）。

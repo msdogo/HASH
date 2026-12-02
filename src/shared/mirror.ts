@@ -213,6 +213,35 @@ export type MirrorEvent =
   | { kind: 'exited'; serial: string; code: number | null }
   | { kind: 'failed'; serial: string; code: string }
 
+/**
+ * 拖拽期间的冻结帧（主进程 → 渲染层，通道 mirror:drag-frame）。
+ *
+ * ===== 为什么右上角拖动时要「冻一帧」=====
+ * 拖动走 Windows 原生 modal move loop，DWM 每移动 1px 都要重新合成
+ * 「宿主窗口 + 一个持续刷新中的视频子窗口」—— 这就是「拖动顶栏卡顿」的成因。
+ * 解决办法是拖动期间把视频子窗口 SW_HIDE 掉，让移动的只剩一个空壳窗口。
+ *
+ * 但藏起来之后宿主自己的 HTML 就露出来了：那块区域是 bg-neutral-900 的空画布，
+ * 上面还写着「正在等待设备画面出现…」。用户实际看到的是「拖一下就黑一下」。
+ *
+ * 所以进拖拽那一刻先用 PrintWindow 抓一帧当前画面交给渲染层，用 <img> 盖在
+ * 画面区上；松手时（dataUrl 为空串）撤掉，真正恢复的视频窗口随即盖住一切。
+ *
+ * 为什么必须交给渲染层画、不能用 Win32 覆盖层：Chromium 的内容由它自己的
+ * Intermediate D3D Window（DirectComposition）合成，GDI 子窗口的 z 序管不到
+ * DComp 视觉树 —— 实测建出来的 STATIC 覆盖层 z 序确实在视频窗口之上、
+ * IsWindowVisible 也是 true，但屏幕上一片黑。
+ */
+export interface MirrorDragFrame {
+  /**
+   * 冻结帧（JPEG data URL）。**空串表示解冻**：把这张图撤掉。
+   *
+   * 用 JPEG 而不是 PNG：一帧 1344×605 的桌面截图 PNG 有几 MB，走 IPC 要几十毫秒；
+   * JPEG 质量 80 大约 60~120KB，转码与传输都在几毫秒量级，而它只显示一次。
+   */
+  dataUrl: string
+}
+
 /** 侧边栏宽度（CSS 像素 = DIP；MirrorWindow.tsx 的 w-14 必须与它一致）。 */
 export const SIDEBAR_WIDTH = 56
 
