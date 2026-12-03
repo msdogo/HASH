@@ -1,8 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import type { DshApi } from '../src/shared/api-contract'
 import type { FsRemoveFactsData } from '../src/shared/file-ops'
-import { E_DEVICE_OFFLINE } from '../src/shared/errors'
-
 /*
  * 【终审 I-1 / 第 9 次假护栏】store 层的**真调用**门禁。
  *
@@ -67,37 +65,24 @@ afterEach(() => {
   fake.restore()
 })
 
-describe('终审 I-1：opStore.prepareDelete 真的去主进程取事实（不是界面猜的）', () => {
-  it('成功路径：window.api.fs.removeFacts 被调用一次，确认框拿到主进程给的事实', async () => {
-    // 动态 import：保证 window.api 在模块初始化前就位（store 在 create() 里读不到也无妨）
-    const { useOpStore } = await import('../src/store/opStore')
-    const store = useOpStore.getState()
-
-    const code = await store.prepareDelete('SERIAL1', ['/sdcard/a.txt'])
-
-    expect(code).toBeNull()
-    expect(fake.removeFacts).toHaveBeenCalledTimes(1)
-    expect(fake.removeFacts).toHaveBeenCalledWith({ serial: 'SERIAL1', targets: ['/sdcard/a.txt'] })
-    const dialog = useOpStore.getState().dialog
-    expect(dialog?.kind).toBe('delete')
-    // 数字必须是主进程给的 3；常量桩会给出 0
-    expect(dialog?.facts?.count).toBe(3)
-    expect(dialog?.facts?.hasNonEmptyDir).toBe(true)
-    // 且**没有**偷偷调 remove（取事实阶段绝不删东西）
-    expect(fake.remove).not.toHaveBeenCalled()
-  })
-
-  it('失败路径：removeFacts 返回错误时不打开确认框（不允许盲删）', async () => {
-    fake.restore()
-    fake = installFakeApi({ factsError: E_DEVICE_OFFLINE })
+describe('删除确认不再调用 removeFacts', () => {
+  it('用列表里的目录信息打开确认框，且这个阶段不删、也不问设备', async () => {
     const { useOpStore } = await import('../src/store/opStore')
     useOpStore.setState({ dialog: null, busy: false, lastSummary: null })
 
-    const code = await useOpStore.getState().prepareDelete('SERIAL1', ['/sdcard/a.txt'])
+    const code = useOpStore.getState().prepareDelete([
+      { path: '/sdcard/a.txt', isDir: false },
+      { path: '/sdcard/DCIM', isDir: true },
+    ])
 
-    expect(code).toBe(E_DEVICE_OFFLINE)
-    expect(fake.removeFacts).toHaveBeenCalledTimes(1)
-    expect(useOpStore.getState().dialog).toBeNull()
+    expect(code).toBeNull()
+    expect(fake.removeFacts).not.toHaveBeenCalled()
+    expect(fake.remove).not.toHaveBeenCalled()
+    const dialog = useOpStore.getState().dialog
+    expect(dialog?.kind).toBe('delete')
+    expect(dialog?.facts?.count).toBe(2)
+    expect(dialog?.facts?.hasNonEmptyDir).toBe(true)
+    expect(dialog?.directories).toEqual(['/sdcard/DCIM'])
   })
 })
 

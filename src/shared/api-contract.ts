@@ -164,6 +164,17 @@ export const FS_REMOVE_FACTS_INPUT = z.object({
 })
 export type FsRemoveFactsInput = z.infer<typeof FS_REMOVE_FACTS_INPUT>
 
+/**
+ * 真正删除的入参。
+ *
+ * directories 是当前列表里的目录。主进程对这些路径用 rm -rf，其余用 rm -f。
+ * 缺省当成没有目录：漏传只会让目录删除失败（rm -f 报 Is a directory），不会误递归。
+ */
+export const FS_REMOVE_INPUT = FS_REMOVE_FACTS_INPUT.extend({
+  directories: z.array(z.string().min(1)).max(500).optional(),
+})
+export type FsRemoveInput = z.infer<typeof FS_REMOVE_INPUT>
+
 /** local:list 入参（dir 可省略，省略即根目录）。 */
 export const LOCAL_LIST_INPUT = z.object({
   dir: z.string().min(1).optional(),
@@ -544,7 +555,7 @@ export interface DshApi {
      * 删除（不可逆）。逐项返回结果：一项失败不影响其余（裁决 4）。
      * 受保护的根路径会被主进程拒绝（E_PROTECTED_PATH）。
      */
-    remove(payload: FsRemoveFactsInput): Promise<IpcResult<FsOpData>>
+    remove(payload: FsRemoveInput): Promise<IpcResult<FsOpData>>
     /** 复制到目标目录（同设备内 cp，不走 USB / 不进队列）。 */
     copy(payload: FsBatchInput): Promise<IpcResult<FsOpData>>
     /** 移动到目标目录（同设备内 mv，原子语义，目标已存在则拒绝）。 */

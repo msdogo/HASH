@@ -140,22 +140,85 @@ describe('记忆读取优先于自动算式（三条路径都要）', () => {
   })
 })
 
-describe('重置窗口大小要连记忆一起清', () => {
-  it('resetSize 里调用了 clearMirrorSize', () => {
+/*
+ * 「重置」现在也是一种手动调宽高（用户原话：「重置也是一种手动调整宽高的一种」）：
+ * 用户点重置 → 窗口变成贴合画面的形状 → 这个形状必须像手拉一样被记住，
+ * 转一次屏再转回来还要是它。旧实现把记忆清掉，转回来就退回自动算式了。
+ */
+describe('重置窗口大小 = 一次手拉（写进当前朝向的记忆，不清掉）', () => {
+  it('resetSize 不再清记忆（清了之后转屏转回来就丢掉刚重置好的形状）', () => {
     expect(resetStart).toBeGreaterThan(-1)
-    expect(resetBlock).toContain('deps.clearMirrorSize?.(serial)')
+    expect(resetBlock).not.toContain('deps.clearMirrorSize?.(')
   })
 
-  it('清记忆发生在应用新尺寸之前（先清再 setContentSize，才不会被刚清掉的值又写回来）', () => {
-    const clearAt = resetBlock.indexOf('deps.clearMirrorSize?.(serial)')
+  it('resetSize 把结果写进记忆，键是当前画面朝向', () => {
+    expect(resetBlock).toContain('deps.setMirrorSize(serial, orientationFor(entry), { width, height })')
+  })
+
+  it('写记忆发生在应用新尺寸之后（先算出贴合尺寸再记，否则记的是旧形状）', () => {
     const applyAt = resetBlock.indexOf('if (entry.defaultSize === null) fallbackSize()')
-    expect(clearAt).toBeGreaterThan(-1)
+    const writeAt = resetBlock.indexOf('deps.setMirrorSize(serial, orientationFor(entry)')
     expect(applyAt).toBeGreaterThan(-1)
-    expect(clearAt).toBeLessThan(applyAt)
+    expect(writeAt).toBeGreaterThan(-1)
+    expect(applyAt).toBeLessThan(writeAt)
   })
 
-  it('不传朝向 = 两个朝向一起清（只清当前朝向的话，转一次屏又变回大窗口）', () => {
-    expect(resetBlock).toContain('deps.clearMirrorSize?.(serial)')
-    expect(resetBlock).not.toContain('deps.clearMirrorSize?.(serial, orientationOf')
+  it('最大化/全屏时不写（那时 getContentSize 是屏幕尺寸，记下来下次开窗会铺满）', () => {
+    expect(resetBlock).toContain('!entry.win.isMaximized()')
+    expect(resetBlock).toContain('!entry.win.isFullScreen()')
+  })
+})
+
+/*
+ * 记忆的**键**必须来自画面，不能来自 adb 探针。
+ *
+ * 探针滞后 1.5 秒，且失败/超时会静默回退 DEFAULT_SCREEN（1080×1920，竖屏）。
+ * 键取错一次，就会把横屏尺寸写进竖屏键（或反过来）—— 用户转回来看到的
+ * 不是自己手拉的那个尺寸，而且完全静默、无从复现。
+ */
+describe('记忆的朝向以画面为准（探针会滞后、会静默回退成竖屏）', () => {
+  it('写记忆不再直接用探针结论当键', () => {
+    expect(source).toContain('const orientationFor = (entry: Entry): MirrorOrientation => {')
+    expect(source).not.toContain('orientationOf(entry.session.screen),')
+  })
+
+  it('画面量不到（嵌入中/嵌入失败）时才退回探针值', () => {
+    const fnStart = source.indexOf('const orientationFor = (entry: Entry): MirrorOrientation => {')
+    const fnEnd = source.indexOf('\n  }', fnStart)
+    const fn = source.slice(fnStart, fnEnd)
+    expect(fn).toContain('entry.video !== null && entry.video.width > 0 && entry.video.height > 0')
+    expect(fn.indexOf('entry.video !== null')).toBeLessThan(fn.indexOf('return orientationOf(entry.session.screen)'))
+  })
+
+  it('开窗量到画面后用画面朝向纠正探针结论（否则重新投屏会取到另一个朝向的记忆）', () => {
+    const correctAt = source.indexOf("if (orientationOf(liveVideo) !== orientationOf(session.screen)) {")
+    const readAt = source.indexOf('const remembered = rememberedContentSize(session.serial, win, session.screen)')
+    expect(correctAt).toBeGreaterThan(-1)
+    expect(readAt).toBeGreaterThan(-1)
+    expect(correctAt).toBeLessThan(readAt)
+  })
+})
+
+/*
+ * 转屏前必须把「刚松手还没去抖落盘」的尺寸抢救进旧朝向的记忆。
+ * 不抢救的话，那次拖动会被转屏分支的 markProgrammaticSize 时间窗挡掉。
+ */
+describe('转屏前先按旧朝向补写记忆', () => {
+  it('存在 flushSizeMemory 且调用了 setMirrorSize', () => {
+    expect(source).toContain('const flushSizeMemory = (orientation: MirrorOrientation = orientationFor(entry)): void => {')
+    expect(source).toContain('deps.setMirrorSize(session.serial, orientation, { width, height })')
+  })
+
+  it('补写发生在切朝向之前（切完 orientationFor 就是新朝向了）', () => {
+    const flushAt = source.indexOf('flushSizeMemory()\n              entry.session.screen = screenSize')
+    expect(flushAt).toBeGreaterThan(-1)
+  })
+
+  it('补写时取消一次挂起的去抖写盘（同一尺寸别写两遍）', () => {
+    const fnStart = source.indexOf('const flushSizeMemory = (orientation')
+    const fn = source.slice(fnStart, source.indexOf('\n        }', fnStart))
+    expect(fn).toContain('clearTimeout(memoryTimer)')
+    expect(fn).toContain('win.isMaximized()')
+    expect(fn).toContain('win.isFullScreen()')
   })
 })

@@ -6,6 +6,7 @@ import {
   isProtectedRemotePath,
   isRemoteInside,
   remoteParent,
+  utf8ByteLength,
 } from '../../src/shared/path-guard'
 import { isErrorCode } from '../../src/shared/errors'
 import {
@@ -161,6 +162,142 @@ export function opsRemoveCommand(target: string, recursive: boolean): string {
 /** stat 类型探测命令（%F 给 "directory" / "regular file" / "symbolic link"）。 */
 export function opsIfExistsCommand(target: string): string {
   return 'stat -c %F -- ' + shellQuote(assertSafeRemotePath(target))
+}
+
+/**
+ * 删除确认探测的单条命令预算（UTF-8 字节）。
+ *
+ * 一条 adb shell 的参数有长度上限。路径本身允许到 4096 字节，
+ * 几百个中文路径拼进同一条命令会在设备侧被截断，探测结果就对不齐。
+ * 24KB 留在常见 ARG_MAX 以下，又足够让普通的一次多选只发一条命令。
+ */
+export const REMOVE_FACTS_COMMAND_BUDGET = 24 * 1024
+
+/** 探测脚本回给主进程的一行：文件 / 链接 / 空目录 / 非空目录 / 不存在。 */
+export type RemoveFactsProbeCode = 'F' | 'L' | 'D' | 'N' | 'M'
+
+/** 一条探测命令和它覆盖的路径（顺序与脚本输出行一致）。 */
+export interface RemoveFactsProbeChunk {
+  command: string
+  paths: string[]
+}
+
+const PROBE_MARK = '# rf-probe'
+
+/**
+ * 把一批路径收成一条 shell：每项只回一个字母，不回路径。
+ *
+ * 文件名可以含制表符和引号，所以不能用分隔符把路径再传回来。
+ * 调用方按「第几行 = 第几个路径」对齐；行数不对就整批作废。
+ *
+ * 目录是否非空用 `ls | head -n 1`：只要看到第一项就停，
+ * 不再把整个相册的文件名拉过 USB。
+ */
+function removeFactsProbeScript(paths: readonly string[]): string {
+  const quoted = paths.map((path) => shellQuote(assertSafeRemotePath(path))).join(' ')
+  return [
+    PROBE_MARK,
+    'for p in ' + quoted + '; do',
+    '  k=$(stat -c %F -- "$p" 2>/dev/null) || { printf \'M\\n\'; continue; }',
+    '  case "$k" in',
+    '    *symbolic*link*|*Symbolic*link*) printf \'L\\n\' ;;',
+    '    *directory*|*Directory*)',
+    '      line=$(LC_ALL=C ls -1A -- "$p/" 2>/dev/null | head -n 1)',
+    '      if [ ! -r "$p" ] || [ ! -x "$p" ]; then printf \'N\\n\'',
+    '      elif [ -n "$line" ]; then printf \'N\\n\'',
+    '      else printf \'D\\n\'',
+    '      fi',
+    '      ;;',
+    '    *) printf \'F\\n\' ;;',
+    '  esac',
+    'done',
+    '',
+  ].join('\n')
+}
+
+/**
+ * 按字节预算把路径切成若干条探测命令。
+ *
+ * 单独一条路径自己就超过预算时仍然发出去：不发就永远确认不了它，
+ * 而一条路径的脚本长度已经是这项探测的下限。
+ */
+export function planRemoveFactsProbe(
+  paths: readonly string[],
+  budget = REMOVE_FACTS_COMMAND_BUDGET,
+): RemoveFactsProbeChunk[] {
+  const chunks: RemoveFactsProbeChunk[] = []
+  let batch: string[] = []
+  const flush = (): void => {
+    if (batch.length === 0) return
+    chunks.push({ command: removeFactsProbeScript(batch), paths: batch })
+    batch = []
+  }
+  for (const path of paths) {
+    const next = [...batch, path]
+    if (batch.length > 0 && utf8ByteLength(removeFactsProbeScript(next)) > budget) {
+      flush()
+      batch = [path]
+    } else {
+      batch = next
+    }
+  }
+  flush()
+  return chunks
+}
+
+/** 从探测脚本的 `for p in ...; do` 里取回路径（测试假设备和往返断言用）。 */
+export function pathsInRemoveFactsProbe(command: string): string[] {
+  const line = command.split('\n').find((item) => item.startsWith('for p in '))
+  if (line === undefined) return []
+  const inner = line.slice('for p in '.length).replace(/; do$/, '')
+  return unquoteShellWords(inner)
+}
+
+/** 解开 shellQuote 生成的单引号单词序列。 */
+function unquoteShellWords(source: string): string[] {
+  const words: string[] = []
+  let index = 0
+  while (index < source.length) {
+    while (source[index] === ' ') index += 1
+    if (index >= source.length) break
+    if (source[index] !== "'") break
+    index += 1
+    let word = ''
+    while (index < source.length) {
+      if (source[index] === "'") {
+        if (source.slice(index, index + 5) === "'\"'\"'") {
+          word += "'"
+          index += 5
+          continue
+        }
+        index += 1
+        break
+      }
+      word += source[index]
+      index += 1
+    }
+    words.push(word)
+  }
+  return words
+}
+
+const PROBE_CODE_LIST = ['F', 'L', 'D', 'N', 'M'] as const
+
+/**
+ * 把探测脚本的 stdout 还原成与路径等长的字母表。
+ *
+ * 行数不对、出现表外字母，都返回 null：调用方据此拒绝打开确认框，
+ * 而不是把缺的那些项猜成「不存在」。
+ */
+export function parseRemoveFactsProbe(stdout: string, count: number): RemoveFactsProbeCode[] | null {
+  const lines = stdout.split(/\r?\n/).filter((line) => line !== '')
+  if (lines.length !== count) return null
+  const codes: RemoveFactsProbeCode[] = []
+  for (const line of lines) {
+    if (!(PROBE_CODE_LIST as readonly string[]).includes(line)) return null
+    codes.push(line as RemoveFactsProbeCode)
+  }
+  return codes
 }
 
 /* ============ 编排 ============ */
@@ -440,14 +577,11 @@ export class RemoteOps {
   /**
    * 删除（唯一不可逆操作，裁决 1）。
    *
-   * 三条硬性前置：
-   * 1. 受保护路径 → E_PROTECTED_PATH（在白名单里，永远不删）；
-   * 2. stat 确认存在 → 不存在报 E_NOT_FOUND（不让 rm 静默成功）；
-   * 3. **符号链接只用 rm -f**：rm 默认删链接本身而不跟随，
-   *    这里用非递归的 -f 把这个事实钉住 —— 万一真机上 rm 对目录链接的默认行为
-   *    与预期不同，也只会失败，不会把链接指向的外部目录递归删掉。
+   * recursive 由当前列表给出：目录 true，文件和符号链接 false。
+   * 不再先 stat、也不再 ls。链接必须走 rm -f，避免 rm -rf 在某些机型上跟着链接删目标。
+   * 已经不存在的路径：rm -f / rm -rf 本身成功（-f），不再单独报 E_NOT_FOUND。
    */
-  async remove(target: string): Promise<OpResult> {
+  async remove(target: string, recursive = false): Promise<OpResult> {
     let path: string
     try {
       path = assertSafeRemotePath(target)
@@ -456,10 +590,6 @@ export class RemoteOps {
     }
     if (isProtectedRemotePath(path)) return { ok: false, code: E_PROTECTED_PATH }
 
-    const kind = await this.statKind(path)
-    if (kind === undefined) return { ok: false, code: E_NOT_FOUND }
-
-    const recursive = kind === 'dir'
     let command: string
     try {
       command = opsRemoveCommand(path, recursive)
@@ -467,36 +597,30 @@ export class RemoteOps {
       return { ok: false, code: errorCodeOf(err) }
     }
 
-    /*
-     * 【I5】递归删除前记一个浅层条目数，失败时用来区分「什么都没删掉」
-     * 和「删掉了一部分」。
-     *
-     * 为什么必须区分：rm -rf 是一条命令一个退出码，它对「一个子项删不掉」
-     * 和「一个子项都没删掉」返回同一个 1。而真机实测（父目录含 chmod 500
-     * 子目录）中间那些**确实已经删掉了**。修前统一报 E_OP_FAILED，其文案
-     * 「操作没有完成，文件保持原样」在部分成功时是假话 —— 用户会据此
-     * 认为重试是安全的，但重试可能以「目标已不存在」大面积失败。
-     *
-     * 代价：目录非空时多一条 ls（毫秒级）；文件删除不数。
-     */
-    const before = recursive ? await this.entryCount(path) : undefined
-
     const result = await this.shell(command)
-    if (result.code !== 0) {
-      const code = classifyFailure(result.stderr)
-      if (before === undefined) return { ok: false, code }
-      const after = await this.entryCount(path)
-      /*
-       * after === undefined 意味着目录本身已经不在了（删完了最后一步才失败，
-       * 或 stat 竞态）—— 那就按「全部删掉」算 remaining = 0，仍报部分完成：
-       * 用户需要知道它真的消失了，而不是「保持原样」。
-       */
-      const remaining = after ?? 0
-      const removed = Math.max(0, before - remaining)
-      if (removed > 0) return { ok: false, code: E_OP_PARTIAL, removed, remaining }
-      return { ok: false, code }
-    }
+    if (result.code !== 0) return { ok: false, code: classifyFailure(result.stderr) }
     return { ok: true }
+  }
+
+  /**
+   * 一次（或按预算拆成几次）查出删除确认需要的类型。
+   *
+   * 返回 null 表示输出对不上路径数：传输层坏了，不能把缺行猜成「文件不存在」。
+   */
+  async probeRemoveFacts(paths: readonly string[]): Promise<Array<{ path: string; code: RemoveFactsProbeCode }> | null> {
+    if (paths.length === 0) return []
+    const plan = planRemoveFactsProbe(paths)
+    const rows: Array<{ path: string; code: RemoveFactsProbeCode }> = []
+    for (const chunk of plan) {
+      const result = await this.shell(chunk.command)
+      const codes = parseRemoveFactsProbe(result.stdout, chunk.paths.length)
+      if (codes === null) return null
+      chunk.paths.forEach((path, index) => {
+        const code = codes[index]
+        if (code !== undefined) rows.push({ path, code })
+      })
+    }
+    return rows
   }
 }
 

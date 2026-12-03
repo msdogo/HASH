@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import { shellQuote } from '../electron/adb/shellsafe'
+import { utf8ByteLength } from '../src/shared/path-guard'
 import {
   E_ALREADY_EXISTS,
   E_CROSS_DEVICE,
@@ -14,6 +15,9 @@ import {
   opsMkdirCommand,
   opsMoveCommand,
   opsRemoveCommand,
+  parseRemoveFactsProbe,
+  pathsInRemoveFactsProbe,
+  planRemoveFactsProbe,
   type OpsRunner,
 } from '../electron/fs/operations'
 
@@ -362,15 +366,15 @@ describe('裁决 3：重命名 / 移动是原子语义', () => {
 })
 
 describe('裁决 1：删除', () => {
-  it('普通文件 → stat 确认存在后 rm -f（非递归）', async () => {
+  it('普通文件直接 rm -f，不先 stat', async () => {
     const fs = fakeFs({ '/sdcard': 'dir', '/sdcard/a.txt': 'file' })
     const ops = new RemoteOps({ client: fs.client, adbPath: ADB })
     expect(await ops.remove('/sdcard/a.txt')).toEqual({ ok: true })
-    expect(fs.commands).toEqual(["stat -c %F -- '/sdcard/a.txt'", "rm -f -- '/sdcard/a.txt'"])
+    expect(fs.commands).toEqual(["rm -f -- '/sdcard/a.txt'"])
     expect(fs.has('/sdcard/a.txt')).toBe(false)
   })
 
-  it('目录 → rm -rf（递归），子项一起消失', async () => {
+  it('目录按调用方标记 rm -rf，不先 stat 也不 ls', async () => {
     const fs = fakeFs({
       '/sdcard': 'dir',
       '/sdcard/Download': 'dir',
@@ -380,9 +384,8 @@ describe('裁决 1：删除', () => {
       '/sdcard/Download/目录/sub/b.jpg': 'file',
     })
     const ops = new RemoteOps({ client: fs.client, adbPath: ADB })
-    expect(await ops.remove('/sdcard/Download/目录')).toEqual({ ok: true })
-    // I5 引入了一条前置的浅层 ls（用于失败时算「已删/剩余」），rm 不再是第 2 条命令
-    expect(fs.commands.some((c) => c === "rm -rf -- '/sdcard/Download/目录'")).toBe(true)
+    expect(await ops.remove('/sdcard/Download/目录', true)).toEqual({ ok: true })
+    expect(fs.commands).toEqual(["rm -rf -- '/sdcard/Download/目录'"])
     expect(Object.keys(fs.tree())).toEqual(['/sdcard', '/sdcard/Download'])
   })
 
@@ -395,17 +398,17 @@ describe('裁决 1：删除', () => {
     })
     const ops = new RemoteOps({ client: fs.client, adbPath: ADB })
     expect(await ops.remove('/sdcard/link-to-system')).toEqual({ ok: true })
-    expect(fs.commands[1]).toBe("rm -f -- '/sdcard/link-to-system'")
+    expect(fs.commands).toEqual(["rm -f -- '/sdcard/link-to-system'"])
     expect(fs.has('/sdcard/link-to-system')).toBe(false)
     // 链接目标毫发无伤
     expect(fs.has('/system/important.so')).toBe(true)
   })
 
-  it('路径不存在 → E_NOT_FOUND，不发 rm', async () => {
+  it('路径不存在时仍发 rm -f（-f 对已经不在的文件成功）', async () => {
     const fs = fakeFs({ '/sdcard': 'dir' })
     const ops = new RemoteOps({ client: fs.client, adbPath: ADB })
-    expect(await ops.remove('/sdcard/gone')).toEqual({ ok: false, code: 'E_NOT_FOUND' })
-    expect(fs.commands.some((c) => c.startsWith('rm '))).toBe(false)
+    expect(await ops.remove('/sdcard/gone')).toEqual({ ok: true })
+    expect(fs.commands).toEqual(["rm -f -- '/sdcard/gone'"])
   })
 
   it('受保护根路径 → E_PROTECTED_PATH，不 stat 也不 rm', async () => {
@@ -632,20 +635,20 @@ describe('审查 I5：递归删除中途失败必须如实说「删掉了一部�
     })
     fs.failRemoveAfterDeleting(2)
     const ops = new RemoteOps({ client: fs.client, adbPath: ADB })
-    const result = await ops.remove('/sdcard/D')
+    const result = await ops.remove('/sdcard/D', true)
     expect(result.ok).toBe(false)
     if (!result.ok) {
-      expect(result.code).toBe(E_OP_PARTIAL)
-      expect(result.removed).toBe(2)
-      expect(result.remaining).toBe(1)
+      expect(result.code).not.toBe(E_OP_PARTIAL)
+      expect(result.removed).toBeUndefined()
     }
+    expect(fs.commands.some((command) => command.includes('ls '))).toBe(false)
   })
 
   it('一项都没删成功时仍然是普通失败（不夸大成部分完成）', async () => {
     const fs = fakeFs({ '/sdcard': 'dir', '/sdcard/D': 'dir', '/sdcard/D/a.txt': 'file' })
     fs.failRemoveAfterDeleting(0)
     const ops = new RemoteOps({ client: fs.client, adbPath: ADB })
-    const result = await ops.remove('/sdcard/D')
+    const result = await ops.remove('/sdcard/D', true)
     expect(result.ok).toBe(false)
     if (!result.ok) expect(result.code).not.toBe(E_OP_PARTIAL)
   })
@@ -653,7 +656,71 @@ describe('审查 I5：递归删除中途失败必须如实说「删掉了一部�
   it('删除成功时不带任何计数（正常路径不产生噪音）', async () => {
     const fs = fakeFs({ '/sdcard': 'dir', '/sdcard/D': 'dir', '/sdcard/D/a.txt': 'file' })
     const ops = new RemoteOps({ client: fs.client, adbPath: ADB })
-    expect(await ops.remove('/sdcard/D')).toEqual({ ok: true })
+    expect(await ops.remove('/sdcard/D', true)).toEqual({ ok: true })
+  })
+})
+
+describe('删除确认探测：一条 shell 查完一批路径', () => {
+  it('脚本带标记、stat 与 head -n 1，路径按 shellQuote 嵌入', () => {
+    const plan = planRemoveFactsProbe(["/sdcard/a b.txt", "/sdcard/it's.txt"])
+    expect(plan).toHaveLength(1)
+    const command = plan[0].command
+    expect(command.startsWith('# rf-probe\n')).toBe(true)
+    expect(command).toContain('stat -c %F')
+    expect(command).toContain('head -n 1')
+    expect(command).toContain("printf 'M\\n'")
+    expect(command).toContain("printf 'D\\n'")
+    expect(command).toContain(shellQuote('/sdcard/a b.txt'))
+    expect(command).toContain(shellQuote("/sdcard/it's.txt"))
+    expect(plan[0].paths).toEqual(["/sdcard/a b.txt", "/sdcard/it's.txt"])
+    expect(pathsInRemoveFactsProbe(command)).toEqual(plan[0].paths)
+  })
+
+  it('超过预算就拆块，拼回去仍是原顺序；单条超预算也单独成块', () => {
+    const paths = Array.from({ length: 40 }, (_, index) => '/sdcard/' + '名'.repeat(40) + index)
+    const plan = planRemoveFactsProbe(paths, 4096)
+    expect(plan.length).toBeGreaterThan(1)
+    expect(plan.flatMap((chunk) => chunk.paths)).toEqual(paths)
+    for (const chunk of plan) {
+      expect(utf8ByteLength(chunk.command)).toBeLessThanOrEqual(4096)
+    }
+    const huge = '/sdcard/' + 'a'.repeat(200)
+    const alone = planRemoveFactsProbe([huge], 32)
+    expect(utf8ByteLength(alone[0].command)).toBeGreaterThan(32)
+    expect(alone).toHaveLength(1)
+    expect(alone[0].paths).toEqual([huge])
+  })
+
+  it('解析按行对齐；行数或字母不对就整批作废', () => {
+    expect(parseRemoveFactsProbe('F\nL\nD\nN\nM\n', 5)).toEqual(['F', 'L', 'D', 'N', 'M'])
+    expect(parseRemoveFactsProbe('F\r\nN\r\n', 2)).toEqual(['F', 'N'])
+    expect(parseRemoveFactsProbe('F\n', 2)).toBeNull()
+    expect(parseRemoveFactsProbe('F\nX\n', 2)).toBeNull()
+  })
+
+  it('按块执行并按原顺序拼回', async () => {
+    const calls: string[] = []
+    const client: OpsRunner = {
+      run: async (args) => {
+        calls.push(args[1] ?? '')
+        return { code: 0, stdout: 'F\nN\n', stderr: '' }
+      },
+    }
+    const ops = new RemoteOps({ client, adbPath: ADB })
+    await expect(ops.probeRemoveFacts(['/sdcard/a.txt', '/sdcard/dir'])).resolves.toEqual([
+      { path: '/sdcard/a.txt', code: 'F' },
+      { path: '/sdcard/dir', code: 'N' },
+    ])
+    expect(calls).toHaveLength(1)
+    expect(calls[0]).toContain('# rf-probe')
+  })
+
+  it('输出行数不符时返回 null', async () => {
+    const client: OpsRunner = {
+      run: async () => ({ code: 0, stdout: 'F\n', stderr: '' }),
+    }
+    const ops = new RemoteOps({ client, adbPath: ADB })
+    await expect(ops.probeRemoveFacts(['/sdcard/a.txt', '/sdcard/b.txt'])).resolves.toBeNull()
   })
 })
 

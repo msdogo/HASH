@@ -3,10 +3,11 @@ import { readFileSync } from 'node:fs'
 import path from 'node:path'
 
 /*
- * 「重置窗口大小」= 按**当前画面**重算内容区尺寸，让宽高刚好撑满、不留黑边。
+ * 「重置窗口大小」= 按**当前画面**判断黑块在哪一对方向，只收那一边（另一维不动）。
  *
- * 历史：旧实现恢复「投屏成功那一刻实测到」的尺寸。它只在画面比例没变过时才对 ——
- * 设备转过屏或开窗用了记忆值，记录值就是旧比例，用户看到「点了重置，黑块还在」。
+ * 历史：① 最初恢复「投屏成功那一刻实测到」的尺寸 —— 画面比例变过时记录值就是旧比例，
+ * 用户看到「点了重置，黑块还在」。② 中途改成整体按比例重算 —— 宽度收了，高度也被
+ * 改掉，用户明确拒绝：「另外两个贴合的高度固定不动」。所以现在是单轴修正。
  *
  * ===== 为什么是源码静态门禁 =====
  * 缺陷现场：竖屏 MI 6 打开投屏，窗口实测 539×900；点重置后变成 523×900，
@@ -87,6 +88,13 @@ describe('重置窗口大小恢复投屏成功时的尺寸', () => {
     expect(resetBlock).toContain('const video = currentVideo()')
     expect(resetBlock).toContain('fitToVideo(video)')
     expect(resetBlock).toContain('resetContentSize(')
+    /*
+     * 「当前尺寸」必须现读 getContentSize()：用户正是靠拖拽改它，缓存下来的值一定比
+     * 真实值旧，判出来的黑块方向就是错的。axis 判定也要真的被用上 ——
+     * axis 为 none 时不动尺寸，否则每点一次窗口都会微抖。
+     */
+    expect(resetBlock).toContain('entry.win.getContentSize()')
+    expect(resetBlock).toContain("if (size.axis !== 'none') entry.win.setContentSize(size.width, size.height)")
     // 记录值只剩下「连画面都量不到」的那条兜底分支
     expect(resetBlock).toContain('setContentSize(entry.defaultSize.width, entry.defaultSize.height)')
     /*

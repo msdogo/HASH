@@ -41,6 +41,10 @@ export const ROW_IDLE_CLASS = 'text-neutral-700 hover:bg-neutral-200/50'
  * 焦点类**始终**附带（选中与未选中都要有）：否则「选中后再 Tab 过去」就看不到焦点了，
  * 而多选场景正是用户最容易用键盘确认当前行的地方。
  */
-export function rowClassName(active: boolean): string {
-  return ROW_BASE_CLASS + ' ' + ROW_FOCUS_CLASS + ' ' + (active ? ROW_ACTIVE_CLASS : ROW_IDLE_CLASS)
+/** 拖到这一行上方、且这一行是可放入的文件夹。 */
+export const ROW_DROP_CLASS = 'bg-sky-100 text-neutral-900'
+
+export function rowClassName(active: boolean, dropHover = false): string {
+  const tone = dropHover ? ROW_DROP_CLASS : (active ? ROW_ACTIVE_CLASS : ROW_IDLE_CLASS)
+  return ROW_BASE_CLASS + ' ' + ROW_FOCUS_CLASS + ' ' + tone
 }

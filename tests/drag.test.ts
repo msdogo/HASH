@@ -1,7 +1,11 @@
 import { describe, it, expect, vi } from 'vitest'
 import {
   collectDroppedPaths,
+  canMoveInto,
+  decodeInternalDrag,
   dragOutTargets,
+  encodeInternalDrag,
+  folderDropDir,
   dropNotice,
   enqueueDroppedFiles,
   prepareDropTarget,
@@ -206,5 +210,24 @@ describe('DOM 事件 → 纯判断', () => {
   it('readDroppedFiles 原样取出 File 列表（顺序不变）', () => {
     const files = ['f1', 'f2']
     expect(readDroppedFiles(fakeEvent(files))).toEqual(files)
+  })
+})
+
+describe('列表内拖到文件夹 = 移动，不是下载', () => {
+  it('载荷能原样还原路径', () => {
+    expect(decodeInternalDrag(encodeInternalDrag(['/sdcard/a.txt', '/sdcard/b']))).toEqual(['/sdcard/a.txt', '/sdcard/b'])
+    expect(decodeInternalDrag('')).toEqual([])
+    expect(decodeInternalDrag('{"a":1}')).toEqual([])
+  })
+
+  it('只有文件夹能当目标', () => {
+    expect(folderDropDir(entry('照片', { isDir: true }), '/sdcard')).toBe('/sdcard/照片')
+    expect(folderDropDir(entry('a.txt'), '/sdcard')).toBeNull()
+  })
+
+  it('不能把文件夹拖进自己或自己的子目录', () => {
+    expect(canMoveInto(['/sdcard/a.txt'], '/sdcard/照片')).toBe(true)
+    expect(canMoveInto(['/sdcard/照片'], '/sdcard/照片')).toBe(false)
+    expect(canMoveInto(['/sdcard/照片'], '/sdcard/照片/内部')).toBe(false)
   })
 })

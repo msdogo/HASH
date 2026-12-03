@@ -11,11 +11,10 @@ import { useOpStore } from '@/store/opStore'
  *
  * ===== 裁决 1：删除的确认框必须说清三件事 =====
  * 1.「将删除 N 项」—— 数字来自主进程的实际检查（fs:remove-facts），不是界面自己数；
- * 2. 前 3 个名字（规格 §9.6），多出的标「另有 N 项未列出」；
- * 3. **其中有非空文件夹** —— 递归删除会连带里面的文件，这句话是用户唯一的警报。
+ * 2. **选中里有文件夹** —— 目录会连内容一起删，这句话是用户唯一的警报；
+ * 3.「N 项不会删除」—— 被安全策略拒绝的只报数量，不逐条列名字。
  *
- * 另外还要显示「N 项被安全策略拒绝」：那些项根本没有尝试删除，
- * 用户看到「3 项将删除 + 1 项被拒」才知道为什么总数对不上。
+ * 不列文件名：名字列表不参与核对，列出来只会让多选时的确认框又长又慢。
  *
  * 组件里不做判断：能否确认、是否破坏性操作全部来自 @shared/op-view（有单测）。
  */
@@ -149,7 +148,7 @@ function OpDialogCard(props: { dialog: OpDialog; serial: string; cwd: string; on
   const confirm = async (): Promise<void> => {
     if (!canGo) return
     if (dialog.kind === 'delete') {
-      await remove(props.serial, dialog.targets)
+      await remove(props.serial, dialog.targets, dialog.directories ?? [])
     } else if (dialog.kind === 'newFolder') {
       await mkdir(props.serial, props.cwd, name)
     } else if (dialog.kind === 'rename') {
@@ -248,12 +247,6 @@ function DeleteFacts(props: { facts: OpDialog['facts'] }) {
   return (
     <div className="mt-3 space-y-2 text-xs text-neutral-700">
       <p className="font-medium text-neutral-900">{tf('op.delete.count', { count: facts.count })}</p>
-      <ul className="max-h-40 space-y-0.5 overflow-auto rounded bg-neutral-50 p-2 font-mono text-[11px]">
-        {facts.names.map((item) => <li key={item} className="truncate">{item}</li>)}
-        {facts.truncated && (
-          <li className="text-neutral-500">{tf('op.delete.more', { rest: facts.count - facts.names.length })}</li>
-        )}
-      </ul>
       {facts.hasNonEmptyDir && (
         <p className="flex items-start gap-1 rounded bg-amber-50 px-2 py-1 text-amber-700">
           <Warn className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
@@ -261,16 +254,9 @@ function DeleteFacts(props: { facts: OpDialog['facts'] }) {
         </p>
       )}
       {facts.blocked.length > 0 && (
-        <div className="rounded bg-neutral-50 px-2 py-1 text-[11px] text-neutral-600">
-          <p>{tf('op.delete.blocked', { count: facts.blocked.length })}</p>
-          <ul className="mt-0.5 space-y-0.5">
-            {facts.blocked.map((item) => (
-              <li key={item.name} className="truncate" title={errorText(item.code ?? 'E_UNKNOWN')}>
-                {item.name} · {errorText(item.code ?? 'E_UNKNOWN')}
-              </li>
-            ))}
-          </ul>
-        </div>
+        <p className="rounded bg-neutral-50 px-2 py-1 text-[11px] text-neutral-600">
+          {tf('op.delete.blocked', { count: facts.blocked.length })}
+        </p>
       )}
       <p className="text-red-700">{t('op.delete.irreversible')}</p>
     </div>

@@ -203,6 +203,25 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
     return { width: clamped.width, height: clamped.height }
   }
 
+  /**
+   * 这条会话当前是横的还是竖的 —— **以画面为准**，不以探针结论为准。
+   *
+   * entry.session.screen 来自 adb 轮询（electron/mirror/orientation.ts）：滞后
+   * 1.5 秒，而且探测失败/超时会静默回退成 DEFAULT_SCREEN（1080×1920，竖屏）。
+   * 拿它当记忆的键，一次超时就会把横屏尺寸写进竖屏键（或反过来）——
+   * 用户转回来看到的就不是自己手拉的那个尺寸，而且完全静默、无从复现。
+   *
+   * scrcpy 子窗口的尺寸**就是**设备屏幕的尺寸（转屏时 scrcpy 自己会跟着改），
+   * 而且它此刻就是用户眼前画面的形状：既实时，又不会回退成默认值。
+   * 只有画面还没量出来（嵌入中/嵌入失败）时才退回探针值。
+   */
+  const orientationFor = (entry: Entry): MirrorOrientation => {
+    if (entry.video !== null && entry.video.width > 0 && entry.video.height > 0) {
+      return orientationOf({ width: entry.video.width, height: entry.video.height })
+    }
+    return orientationOf(entry.session.screen)
+  }
+
   const disposeEntry = (serial: string): void => {
     const entry = entries.get(serial)
     if (entry === undefined) return
@@ -423,6 +442,16 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
          */
         let autoDefaultSize: { width: number; height: number } | null = null
         if (liveVideo.width > 0 && liveVideo.height > 0) {
+          /*
+           * 画面朝向与探针结论不一致时，以画面为准（理由见 orientationFor）。
+           *
+           * 必须放在**下面读记忆之前**：rememberedContentSize 的键就是这条会话的
+           * 朝向，探针超时回退过就会取到另一个朝向的记忆 —— 用户报的
+           * 「重新投屏时横屏宽高被重置」正是这条路径。
+           */
+          if (orientationOf(liveVideo) !== orientationOf(session.screen)) {
+            entry.session.screen = { width: liveVideo.width, height: liveVideo.height }
+          }
           const scale = screen.getDisplayMatching(win.getBounds()).scaleFactor
           /*
            * 优先用「用户上次在这个朝向下手拉的尺寸」。这里必须再做一次记忆读取
@@ -644,11 +673,7 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
               memoryTimer = null
               if (win.isDestroyed()) return
               const [width, height] = win.getContentSize()
-              deps.setMirrorSize?.(
-                session.serial,
-                orientationOf(entry.session.screen),
-                { width, height },
-              )
+              deps.setMirrorSize?.(session.serial, orientationFor(entry), { width, height })
             }, MIRROR_SIZE_MEMORY_DEBOUNCE_MS)
             memoryTimer.unref?.()
           }
@@ -674,6 +699,27 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
             memoryTimer = null
           }
         })
+
+        /*
+         * 立刻把当前内容区尺寸写进记忆，不等去抖。
+         *
+         * 为什么需要它：onResize 的写盘攒 400ms，而转屏那一步会 markProgrammaticSize()
+         * 开一个 700ms 的时间窗 —— 用户「刚松手就转屏」的那次拖动正好落在窗口里，
+         * 被当成程序性改动丢掉。转回来自然还是旧尺寸（用户报的第二个现象）。
+         *
+         * 写盘条件与 onResize 保持一致：最大化/全屏时 getContentSize 是屏幕尺寸，
+         * 记下来会让下次开窗直接铺满。
+         */
+        const flushSizeMemory = (orientation: MirrorOrientation = orientationFor(entry)): void => {
+          if (deps.setMirrorSize === undefined) return
+          if (win.isDestroyed() || win.isMaximized() || win.isFullScreen()) return
+          if (memoryTimer !== null) {
+            clearTimeout(memoryTimer)
+            memoryTimer = null
+          }
+          const [width, height] = win.getContentSize()
+          deps.setMirrorSize(session.serial, orientation, { width, height })
+        }
 
         /*
          * 看门狗：兜住「不是 resize 引起」的抢层。
@@ -812,6 +858,14 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
                *   - 窗口尺寸：不跟着变就是「横窗口里放竖画面」；
                *   - entry.defaultSize：重置要回到**转屏后**的形状。
                */
+              /*
+               * 先按**旧朝向**把此刻的尺寸抢救进记忆，再切朝向。
+               *
+               * 顺序不能反：orientationFor 读的是画面朝向，切完就是新朝向了。
+               * 不抢救的话，转屏前那 400ms 内刚松手的一次拖动会被下面
+               * markProgrammaticSize 的时间窗挡掉，用户转回来发现高度不对。
+               */
+              flushSizeMemory()
               entry.session.screen = screenSize
               // 转屏引起的尺寸变化不是用户手拉：别让它在 400ms 后覆盖掉记忆
               markProgrammaticSize()
@@ -1021,16 +1075,19 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
       const fitToVideo = (video: { width: number; height: number }): void => {
         const display = screen.getDisplayMatching(entry.win.getBounds())
         const frame = measuredFrame(entry.win)
-        const size = resetContentSize(
-          video.width,
-          video.height,
-          display.scaleFactor,
-          display.workAreaSize,
-          frame,
-          DEFAULT_WINDOW_MAX_HEIGHT,
-          windowRatio(),
-        )
-        entry.win.setContentSize(size.width, size.height)
+        /*
+         * 「当前尺寸」必须现读，不能记在 entry 里：用户正是靠拖拽改它，
+         * 记下来的值一定比真实值旧，那样判出来的黑块方向就是错的。
+         * 读的位置也必须在 unmaximize() 之后（调用方已保证），最大化时 getContentSize
+         * 返回的是屏幕尺寸，会误判成「上下有黑块」。
+         */
+        const [contentWidth, contentHeight] = entry.win.getContentSize()
+        const size = resetContentSize(video.width, video.height, {
+          width: contentWidth,
+          height: contentHeight,
+        })
+        // axis 为 none 说明画面已经贴合，尺寸一个像素都不改（只做下面的位置夹取）
+        if (size.axis !== 'none') entry.win.setContentSize(size.width, size.height)
         /*
          * 窗口缩小后左上角没动，可能整块落在屏幕外（用户把它拖到右下角再点重置）。
          * 只挪位置不动尺寸，所以不会破坏上面算好的比例。
@@ -1049,13 +1106,14 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
       }
 
       /*
-       * 重置 = 回到自动算式，所以记忆必须一起清掉。
+       * 重置**不清记忆**，反而是往记忆里写（见方法末尾）。
        *
-       * 不清的话：用户手拉出一个 1600 宽的大窗口 → 点「重置窗口大小」→ 窗口缩回
-       * 自动尺寸看着正常 → 关掉重开/转一次屏，又变回 1600 宽。用户会觉得重置没生效。
-       * 两个朝向一起清：他点重置的意思通常是"别记着我调过的"。
+       * 旧实现这里调 clearMirrorSize —— 那时「重置」的语义是「回到自动算式」，
+       * 记忆会把窗口又拉回用户手拉的大尺寸，必须一起清。现在的语义已经改成
+       * 「按当前画面重算」：算出来的就是用户想要的形状，清掉记忆反而让他在
+       * 转一次屏再转回来之后丢掉这个形状（用户原话：「重置也是一种手动调整
+       * 宽高的一种」）。
        */
-      deps.clearMirrorSize?.(serial)
       markProgrammaticSize()
 
       /*
@@ -1078,6 +1136,23 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
         } else {
           fitToVideo(video)
         }
+      }
+
+      /*
+       * 重置出来的尺寸就是用户要的形状，记成**当前朝向**的记忆。
+       *
+       * 只在真的改完了才写（上面三条分支都走完）：这样转屏转回来、关掉重开，
+       * 拿到的都是这次重置的结果，而不是自动算式。
+       * 不去清另一个朝向：用户只调了这一面，另一面该保留他上次的样子。
+       */
+      if (
+        deps.setMirrorSize !== undefined &&
+        !entry.win.isDestroyed() &&
+        !entry.win.isMaximized() &&
+        !entry.win.isFullScreen()
+      ) {
+        const [width, height] = entry.win.getContentSize()
+        deps.setMirrorSize(serial, orientationFor(entry), { width, height })
       }
 
       /*

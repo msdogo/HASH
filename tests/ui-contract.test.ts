@@ -204,7 +204,8 @@ describe('任务 9：文件操作与本地双栏契约（静态断言）', () =>
   it('渲染层的文件操作与本地访问只经 window.api（不绕过 preload）', () => {
     const opStore = read('src/store/opStore.ts')
     // 写操作必须走 api-contract 里的通道
-    for (const call of ['window.api.fs.mkdir(', 'window.api.fs.rename(', 'window.api.fs.removeFacts(', 'window.api.fs.remove(', 'window.api.fs.copy(', 'window.api.fs.move(']) {
+    // 删除确认不再调 removeFacts：数量和是否目录来自当前列表。真正删除仍走 remove。
+    for (const call of ['window.api.fs.mkdir(', 'window.api.fs.rename(', 'window.api.fs.remove(', 'window.api.fs.copy(', 'window.api.fs.move(']) {
       expect(opStore, call).toContain(call)
     }
     // 裁决 7：下载必须走传输队列（不是自己 spawn / 不是 fs.copy）

@@ -23,6 +23,7 @@ import type {
   FsListInput,
   FsMkdirInput,
   FsRemoveFactsInput,
+  FsRemoveInput,
   FsRenameInput,
   LocalFileStatInput,
   LocalListInput,
@@ -145,7 +146,7 @@ export function buildApi(deps: PreloadDeps): DshApi {
         deps.invoke(CH.FS_RENAME, payload) as Promise<IpcResult<FsOpData>>,
       removeFacts: (payload: FsRemoveFactsInput): Promise<IpcResult<FsRemoveFactsData>> =>
         deps.invoke(CH.FS_REMOVE_FACTS, payload) as Promise<IpcResult<FsRemoveFactsData>>,
-      remove: (payload: FsRemoveFactsInput): Promise<IpcResult<FsOpData>> =>
+      remove: (payload: FsRemoveInput): Promise<IpcResult<FsOpData>> =>
         deps.invoke(CH.FS_REMOVE, payload) as Promise<IpcResult<FsOpData>>,
       copy: (payload: FsBatchInput): Promise<IpcResult<FsOpData>> =>
         deps.invoke(CH.FS_COPY, payload) as Promise<IpcResult<FsOpData>>,

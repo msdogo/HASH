@@ -91,73 +91,69 @@ describe('重置窗口大小的算式', () => {
   })
 })
 
+
 /*
- * 重置改成「按当前画面现场重算」之后的算式门禁。
+ * 「重置」只修**带黑边的那一对方向**之后的算式门禁。
  *
  * 与上面几例的区别：这里直接调 resetContentSize（resetSize 真正用的那个函数），
- * 而不是照抄一遍 videoSizeFor + windowFitSize —— 抄一遍的话，函数改了用例不会红，
- * 门禁就名存实亡。
+ * 而不是照抄一遍算式 —— 抄一遍的话，函数改了用例不会红，门禁就名存实亡。
+ *
+ * 用户的要求原话：「记得还有上下黑边的，你要自主判断 是哪两个方向有黑边，
+ * 只去吃带黑边的，另外两个贴合的高度固定不动」。所以每个用例都同时断言
+ * 「改了的那一维确实是贴合后的值」和「另一维逐像素原样」。
  */
-describe('resetContentSize：重置时按当前画面重算', () => {
-  const workArea = { width: 1920, height: 1040 }
-
-  it('刚好装下画面：可用区等于视频尺寸，fitRect 无黑边', () => {
-    const size = resetContentSize(400, 400, 1, workArea)
-    expect(size.width).toBe(400 + SIDEBAR_WIDTH)
-    expect(size.height).toBe(400 + HEADER_HEIGHT)
-    const available = availableRect(size, 1)
-    const rect = fitRect(available, 400, 400)
-    expect(rect.width).toBe(400)
-    expect(rect.height).toBe(400)
-    expect(rect.x).toBe(0)
-    expect(rect.y).toBe(HEADER_HEIGHT)
+describe('resetContentSize：只收带黑边的那一维', () => {
+  it('竖屏画面装在偏宽的窗口里 → 左右有黑块，只改宽度，高度原样', () => {
+    const current = { width: 1200, height: 700 }
+    const size = resetContentSize(1080, 2400, current)
+    expect(size.axis).toBe('width')
+    expect(size.height).toBe(current.height) // 高度一个像素都不动
+    const usableHeight = current.height - HEADER_HEIGHT
+    expect(size.width).toBe(Math.round((usableHeight * 1080) / 2400) + SIDEBAR_WIDTH)
+    expect(size.width).toBeLessThan(current.width)
   })
 
-  it('横向画面得到横向窗口，纵向画面得到纵向窗口（转屏后不沿用旧形状）', () => {
-    const landscape = resetContentSize(2400, 1080, 1, workArea)
-    const portrait = resetContentSize(1080, 2400, 1, workArea)
-    expect(landscape.width).toBeGreaterThan(landscape.height)
-    expect(portrait.height).toBeGreaterThan(portrait.width)
+  it('横屏画面装在偏高的窗口里 → 上下有黑块，只改高度，宽度原样', () => {
+    const current = { width: 1000, height: 900 }
+    const size = resetContentSize(2400, 1080, current)
+    expect(size.axis).toBe('height')
+    expect(size.width).toBe(current.width) // 宽度一个像素都不动
+    const usableWidth = current.width - SIDEBAR_WIDTH
+    expect(size.height).toBe(Math.round(usableWidth / (2400 / 1080)) + HEADER_HEIGHT)
+    expect(size.height).toBeLessThan(current.height)
   })
 
-  it('屏幕装不下时等比缩小：比例不变，所以缩完仍然没有黑边', () => {
-    const small = { width: 1200, height: 700 }
-    const size = resetContentSize(2400, 1200, 1, small)
-    expect(size.width).toBeLessThanOrEqual(small.width)
-    expect(size.height).toBeLessThanOrEqual(small.height)
-    const rect = fitRect(availableRect(size, 1), 2400, 1200)
-    /*
-     * 缩完之后比例不变，所以只剩取整抖动：clampToWorkArea 用 Math.round 收窄，
-     * 宽或高会多出几个 DIP。这里按 2% 判，不用固定像素 —— 2400 宽的画面缩到
-     * 1200 窗口时会抖出 8px，而用户报的黑块是几百 px，两者不是一回事。
-     */
-    const slackW = Math.max(2, Math.round((size.width - SIDEBAR_WIDTH) * 0.02))
-    const slackH = Math.max(2, Math.round((size.height - HEADER_HEIGHT) * 0.02))
-    expect(Math.abs(rect.width - (size.width - SIDEBAR_WIDTH))).toBeLessThanOrEqual(slackW)
-    expect(Math.abs(rect.height - (size.height - HEADER_HEIGHT))).toBeLessThanOrEqual(slackH)
+  it('已经贴合的画面：什么都不改（axis 为 none）', () => {
+    // 可用区正好等于 16:9 画面：800×450
+    const current = { width: 800 + SIDEBAR_WIDTH, height: 450 + HEADER_HEIGHT }
+    const size = resetContentSize(1600, 900, current)
+    expect(size.axis).toBe('none')
+    expect(size.width).toBe(current.width)
+    expect(size.height).toBe(current.height)
   })
 
-  it('算上窗口隐形边框：外框不超出可用区域', () => {
-    const frame = { width: 16, height: 16 }
-    const size = resetContentSize(1920, 1080, 1, workArea, frame)
-    expect(size.width + frame.width).toBeLessThanOrEqual(workArea.width)
-    expect(size.height + frame.height).toBeLessThanOrEqual(workArea.height)
+  it('一两个像素的取整抖动不算黑块（否则每点一次窗口都会微抖）', () => {
+    const current = { width: 801 + SIDEBAR_WIDTH, height: 450 + HEADER_HEIGHT }
+    const size = resetContentSize(1600, 900, current)
+    expect(size.axis).toBe('none')
+    expect(size.width).toBe(current.width)
   })
 
-  it('高 DPI 按 scaleFactor 折算（2x 屏幕上物理像素只需要一半的 DIP）', () => {
-    const at1x = resetContentSize(400, 400, 1, workArea)
-    const at2x = resetContentSize(400, 400, 2, workArea)
-    expect(at2x.width).toBe(200 + SIDEBAR_WIDTH)
-    expect(at2x.height).toBe(200 + HEADER_HEIGHT)
-    expect(at1x.width).toBeGreaterThan(at2x.width)
+  it('收完之后 fitRect 真的没有黑边（收窄的那一维刚好被画面撑满）', () => {
+    const current = { width: 1200, height: 700 }
+    const size = resetContentSize(1080, 2400, current)
+    const rect = fitRect(availableRect({ width: size.width, height: size.height }, 1), 1080, 2400)
+    expect(Math.abs(rect.width - (size.width - SIDEBAR_WIDTH))).toBeLessThanOrEqual(2)
+    expect(Math.abs(rect.height - (size.height - HEADER_HEIGHT))).toBeLessThanOrEqual(2)
   })
 
-  it('档位比例沿用 windowFitSize 的口径（只缩画面，顶栏侧边栏不缩）', () => {
-    const full = resetContentSize(400, 400, 1, workArea, { width: 0, height: 0 }, 900, 1)
-    const half = resetContentSize(400, 400, 1, workArea, { width: 0, height: 0 }, 900, 0.5)
-    expect(half.width).toBe(200 + SIDEBAR_WIDTH)
-    expect(half.height).toBe(200 + HEADER_HEIGHT)
-    expect(full.width).toBeGreaterThan(half.width)
+  it('退化输入原样返回：画面未知、或窗口小到没有画面区', () => {
+    const current = { width: 800, height: 600 }
+    const unknown = resetContentSize(0, 0, current)
+    expect(unknown.axis).toBe('none')
+    expect(unknown.width).toBe(current.width)
+    const tiny = resetContentSize(800, 600, { width: 40, height: 20 })
+    expect(tiny.axis).toBe('none')
+    expect(tiny.height).toBe(20)
   })
 })
-

@@ -1,6 +1,7 @@
 import { errorText, tf } from './i18n'
 import { toErrorCode } from './errors'
 import { joinEntryPath } from './file-view'
+import { isRemoteInside } from './path-guard'
 import type { FileEntry, IpcResult } from './types'
 import type { TransferTask } from './transfer'
 
@@ -229,6 +230,51 @@ export function prepareDropTarget(event: DragEventLike): void {
  * 返回空数组而不是抛错：拖的不是文件（选中的文本、网页链接）时
  * 正确的反应是什么都不做，而不是给用户一个错误框。
  */
+/**
+ * 列表内部拖动的标记。
+ *
+ * 行上开始拖时写入，文件夹行 drop 时读出。
+ * 没有这个标记的 drop 才是资源管理器拖进来的上传。
+ */
+export const INTERNAL_DRAG_MIME = 'application/x-adbfm-move'
+
+/** 把要移动的设备路径写成拖拽载荷。 */
+export function encodeInternalDrag(paths: readonly string[]): string {
+  return JSON.stringify(paths)
+}
+
+/** 从 drop 读回路径。不是内部拖拽、或内容坏了，就返回空数组。 */
+export function decodeInternalDrag(raw: string): string[] {
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (!Array.isArray(parsed)) return []
+    return parsed.filter((item): item is string => typeof item === 'string' && item.length > 0)
+  } catch {
+    return []
+  }
+}
+
+/**
+ * 拖到这一行时的目标目录。不是文件夹就没有目标（拖到文件上什么都不做）。
+ */
+export function folderDropDir(entry: { name: string; isDir: boolean }, cwd: string): string | null {
+  if (!entry.isDir) return null
+  return joinEntryPath(cwd, entry.name)
+}
+
+/**
+ * 这些源能不能移进目标目录。
+ *
+ * 源本身、或源的子目录，都不能当目标：那是把文件夹拖进自己。
+ */
+export function canMoveInto(sources: readonly string[], destDir: string): boolean {
+  for (const source of sources) {
+    if (source === destDir) return false
+    if (isRemoteInside(source, destDir)) return false
+  }
+  return destDir !== ''
+}
+
 export function readDroppedFiles(event: DragEventLike): unknown[] {
   const files = event.dataTransfer?.files
   if (files === null || files === undefined) return []

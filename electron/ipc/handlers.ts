@@ -20,6 +20,7 @@ import {
   FS_LIST_INPUT,
   FS_MKDIR_INPUT,
   FS_REMOVE_FACTS_INPUT,
+  FS_REMOVE_INPUT,
   FS_RENAME_INPUT,
   LOCAL_FILE_STAT_INPUT,
   LOCAL_LIST_INPUT,
@@ -245,7 +246,7 @@ export interface FileOpsController {
   mkdir(serial: string, dir: string, name: string): Promise<{ ok: true } | { ok: false; code: string }>
   rename(serial: string, from: string, newName: string): Promise<{ ok: true } | { ok: false; code: string }>
   removeFacts(serial: string, targets: readonly string[]): Promise<FsRemoveFactsData>
-  remove(serial: string, targets: readonly string[]): Promise<FsOpData>
+  remove(serial: string, targets: readonly string[], directories?: readonly string[]): Promise<FsOpData>
   copy(serial: string, sources: readonly string[], dstDir: string | undefined): Promise<FsOpData>
   move(serial: string, sources: readonly string[], dstDir: string | undefined): Promise<FsOpData>
 }
@@ -558,12 +559,12 @@ export function registerHandlers(deps: HandlerDeps, ipc: IpcMainLike): void {
    * 两层各自独立，不把安全押在单一层上。
    */
   handle(CH.FS_REMOVE, async (_event, payload): Promise<IpcResult<FsOpData>> => {
-    const parsed = preflight<{ serial: string; targets: string[] }>(payload, FS_REMOVE_FACTS_INPUT)
+    const parsed = preflight<{ serial: string; targets: string[]; directories?: string[] }>(payload, FS_REMOVE_INPUT)
     if (!parsed.ok) return fail(parsed.error)
     if (deps.devices.get(parsed.data.serial) === undefined) return fail(E_NO_SERIAL)
     if (deps.adbPath() === '') return fail(E_ADB_NOT_FOUND)
     try {
-      return { ok: true, data: await deps.ops.remove(parsed.data.serial, parsed.data.targets) }
+      return { ok: true, data: await deps.ops.remove(parsed.data.serial, parsed.data.targets, parsed.data.directories ?? []) }
     } catch (err) {
       return fail(toErrorCode(err))
     }
