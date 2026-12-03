@@ -247,9 +247,24 @@ describe('mirror service', () => {
     expect(sp.killed).toHaveLength(1)
   })
 
-  it('stop 不存在的会话是安全空操作', async () => {
-    const { svc } = makeService({})
+  it('stop 不存在的会话是安全空操作（也不推事件）', async () => {
+    const { svc, events } = makeService({})
     await expect(svc.stop('NOPE')).resolves.toBeUndefined()
+    expect(events).toHaveLength(0)
+  })
+
+  it('主动 stop → 推 exited 事件（窗口管理器靠它关窗）', async () => {
+    const { svc, events } = makeService({})
+    await svc.start('S1')
+    await svc.stop('S1')
+    /*
+     * 不推这一条，宿主窗口就没人关：进程没了、黑框还在，再点投屏时窗口管理器
+     * 因为 entries 里旧 entry 还在而直接 focus 早退，新 scrcpy 窗口永远嵌不进画面。
+     */
+    const last = events[events.length - 1] as { kind: string; serial: string; code: number | null }
+    expect(last.kind).toBe('exited')
+    expect(last.serial).toBe('S1')
+    expect(last.code).toBeNull()
   })
 
   it('adb 未定位 → E_ADB_NOT_FOUND，且不 spawn', async () => {

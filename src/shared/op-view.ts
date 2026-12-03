@@ -28,8 +28,10 @@ export interface OpDialog {
   kind: OpDialogKind
   /** 参与本次操作的完整路径（删除/复制/移动是多项；新建/改名由输入框给名字）。 */
   targets: string[]
-  /** 删除专用：必须在打开对话框之前由主进程算好。缺省表示「还没拿到」。 */
+  /** 删除专用：打开对话框之前由当前列表算好。缺省表示「还没拿到」。 */
   facts?: OpFacts
+  /** 删除时按目录递归的路径。文件和链接不在这里。 */
+  directories?: string[]
 }
 
 /** 操作状态（每个设备一份，随 fileStore 分片一起存）。 */
@@ -44,7 +46,7 @@ export interface OpState {
 export const EMPTY_OP_STATE: OpState = { dialog: null, busy: false, lastSummary: null }
 
 export type OpAction =
-  | { type: 'openConfirm'; kind: OpDialogKind; targets: string[]; facts?: OpFacts }
+  | { type: 'openConfirm'; kind: OpDialogKind; targets: string[]; facts?: OpFacts; directories?: string[] }
   | { type: 'close' }
   | { type: 'setBusy'; busy: boolean }
   | { type: 'finish'; summary: OpSummary }
@@ -56,7 +58,7 @@ export type OpAction =
  * 三条禁止（每一条都对应一次真实教训）：
  * 1. **busy**：正在跑的时候再确认一次 = 对同一批文件操作两遍，
  *    第二遍会撞上「目标已存在」而全部失败，用户看到一堆莫名其妙的错误；
- * 2. **删除没有 facts**：说明「将删除 N 项 / 前 3 个名字 / 是否非空」根本没拿到，
+ * 2. **删除没有 facts**：说明「将删除 N 项 / 是否非空」根本没拿到，
  *    这时确认等于让用户盲删 —— 裁决 1 明确禁止；
  * 3. **删除的 count 为 0**：全部项都被安全策略拒了（例如只选了 /sdcard），
  *    确认按钮应该不可用，而不是「点了没反应」。
@@ -100,6 +102,7 @@ export function opReducer(state: OpState, action: OpAction): OpState {
           kind: action.kind,
           targets: action.targets,
           ...(action.facts === undefined ? {} : { facts: action.facts }),
+          ...(action.directories === undefined ? {} : { directories: action.directories }),
         },
       }
     case 'close':

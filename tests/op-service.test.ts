@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import { FsOpsService } from '../electron/fs/op-service'
-import type { OpsRunner } from '../electron/fs/operations'
+import { pathsInRemoveFactsProbe, type OpsRunner } from '../electron/fs/operations'
 
 /*
  * 裁决 4 的服务层证据：批量操作必须逐项容错、结果可追溯。
@@ -55,6 +55,16 @@ function fakeDevice(initial: Record<string, Kind>): { client: OpsRunner; command
     run: async (args: string[]) => {
       const cmd = args[1]
       commands.push(cmd)
+      if (cmd.includes('# rf-probe')) {
+        const lines = pathsInRemoveFactsProbe(cmd).map((path) => {
+          const kind = nodes.get(path)
+          if (kind === undefined) return 'M'
+          if (kind === 'link') return 'L'
+          if (kind === 'dir') return children(path).length === 0 ? 'D' : 'N'
+          return 'F'
+        })
+        return { code: 0, stdout: lines.join('\n') + '\n', stderr: '' }
+      }
       const t = argv(cmd)
       if (t[0] === 'stat') {
         const kind = nodes.get(t[4])
@@ -128,9 +138,10 @@ describe('裁决 4：3 项里第 2 项失败', () => {
     ])
     expect(result.results).toEqual([
       { name: 'a.txt', ok: true },
-      { name: 'b.txt', ok: false, code: 'E_NOT_FOUND' },
+      { name: 'b.txt', ok: true },
       { name: 'c.txt', ok: true },
     ])
+    expect(dev.commands.some((command) => command.startsWith('stat '))).toBe(false)
     expect(dev.tree()).toContain('/sdcard/Download')  // 目录还在
     expect(dev.tree()).not.toContain('/sdcard/Download/a.txt')
     expect(dev.tree()).not.toContain('/sdcard/Download/c.txt')
@@ -242,6 +253,35 @@ describe('删除确认事实（裁决 1）', () => {
     const dev = fakeDevice({ '/sdcard': 'dir', '/sdcard/Download': 'dir', '/sdcard/Download/Empty': 'dir' })
     const facts = await service(dev.client).removeFacts('S', ['/sdcard/Download/Empty'])
     expect(facts.hasNonEmptyDir).toBe(false)
+  })
+
+  it('多项只发一条探测 shell（目录用 head 停在第一项），不再一项一条 stat', async () => {
+    const dev = fakeDevice({
+      '/sdcard': 'dir',
+      '/sdcard/Download': 'dir',
+      '/sdcard/Download/a.txt': 'file',
+      '/sdcard/Download/b.txt': 'file',
+      '/sdcard/Download/DCIM': 'dir',
+      '/sdcard/Download/DCIM/inner.jpg': 'file',
+    })
+    const facts = await service(dev.client).removeFacts('S', [
+      '/sdcard/Download/a.txt',
+      '/sdcard/Download/b.txt',
+      '/sdcard/Download/DCIM',
+    ])
+    expect(facts.count).toBe(3)
+    expect(facts.hasNonEmptyDir).toBe(true)
+    const probes = dev.commands.filter((command) => command.includes('# rf-probe'))
+    expect(probes).toHaveLength(1)
+    expect(probes[0]).toContain('head -n 1')
+    expect(dev.commands.some((command) => command.startsWith('stat -c %F'))).toBe(false)
+  })
+
+  it('探测行数对不上时抛 E_OP_FAILED，不把缺行当成「文件不存在」', async () => {
+    const client: OpsRunner = {
+      run: async () => ({ code: 0, stdout: 'F\n', stderr: '' }),
+    }
+    await expect(service(client).removeFacts('S', ['/sdcard/a.txt', '/sdcard/b.txt'])).rejects.toThrow('E_OP_FAILED')
   })
 })
 
@@ -394,13 +434,12 @@ describe('第 3 轮复审 N-2：别名形式的受保护后代在 fs 层也被�
 
   it('同一批里混入别名受保护项：只有它被拒，其余照常执行', async () => {
     const dev = deviceWith('/mnt/sdcard/Android/data')
-    const result = await service(dev.client).remove('S', ['/sdcard/Download', '/mnt/sdcard/Android/data'])
+    const result = await service(dev.client).remove('S', ['/sdcard/Download', '/mnt/sdcard/Android/data'], ['/sdcard/Download'])
     expect(result.results).toEqual([
       { name: 'Download', ok: true },
       { name: 'data', ok: false, code: 'E_PROTECTED_PATH' },
     ])
-    // 只对合法那一项发了命令（含 stat/ls 这类探测），且没有任何一条命令提到别名路径
-    expect(dev.commands.length).toBeGreaterThan(0)
+    expect(dev.commands).toEqual(["rm -rf -- '/sdcard/Download'"])
     expect(dev.commands.some((c) => c.includes('/mnt/sdcard'))).toBe(false)
     expect(dev.tree()).toContain('/mnt/sdcard/Android/data')
   })

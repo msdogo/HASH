@@ -20,7 +20,7 @@ import { createCwdMemo, createCwdRestore, openedAt } from '@shared/cwd-memo'
 import { makeDownloadHandler } from '@shared/download-flow'
 import { makeSingleFileDownload, openFile } from '@shared/double-click'
 import { downloadDirForDownload } from '@shared/settings'
-import { dragOutTargets, dropNotice, enqueueDroppedFiles, prepareDropTarget, readDroppedFiles } from '@shared/drag'
+import { INTERNAL_DRAG_MIME, canMoveInto, decodeInternalDrag, dragOutTargets, dropNotice, encodeInternalDrag, enqueueDroppedFiles, folderDropDir, prepareDropTarget, readDroppedFiles } from '@shared/drag'
 import { createTerminalRefreshWatcher, type RefreshContext } from '@shared/upload-refresh'
 import {
   contextSelectionFor,
@@ -40,6 +40,7 @@ import { useSettingsStore } from '@/store/settingsStore'
 import { useTransferStore } from '@/store/transferStore'
 import { useDragStore } from '@/store/dragStore'
 import { joinEntryPath } from '@shared/file-view'
+import type { DeletePick } from '@shared/delete-flow'
 
 /**
  * 文件页（任务 7）。
@@ -108,6 +109,7 @@ export function FilesPage() {
   const openOp = useOpStore((state) => state.open)
   const prepareDelete = useOpStore((state) => state.prepareDelete)
   const download = useOpStore((state) => state.download)
+  const moveEntries = useOpStore((state) => state.move)
 
   /*
    * 拖拽（简报 C）。
@@ -117,7 +119,6 @@ export function FilesPage() {
    */
   const dragPreparing = useDragStore((state) => state.preparing)
   const dragNotice = useDragStore((state) => state.notice)
-  const dragOut = useDragStore((state) => state.dragOut)
   const dismissDragNotice = useDragStore((state) => state.dismissNotice)
 
   /*
@@ -439,13 +440,21 @@ export function FilesPage() {
    * 从 store 现取当前 entries：visibleEntries 是「过滤+排序后」的展示数组，
    * 而 selected 里存的是名字 —— 两者按名字对齐即可，不必再订阅一份 entries。
    */
-  const selectedTargets = useCallback((): string[] => {
+  const selectedPicks = useCallback((): DeletePick[] => {
     if (serial === null) return []
     const view = useFileStore.getState().views[serial]
     const names = view?.selected ?? []
     const base = view?.cwd ?? current.cwd
-    return names.map((name) => joinEntryPath(base, name))
+    const byName = new Map((view?.entries ?? []).map((entry) => [entry.name, entry]))
+    return names.map((name) => ({
+      path: joinEntryPath(base, name),
+      isDir: byName.get(name)?.isDir === true,
+    }))
   }, [serial, current.cwd])
+
+  const selectedTargets = useCallback((): string[] => {
+    return selectedPicks().map((item) => item.path)
+  }, [selectedPicks])
 
   /**
    * 下载到本地（裁决 7：任务 8 遗留 I4 的界面入口）。
@@ -534,6 +543,7 @@ export function FilesPage() {
    * 交给 enqueueDroppedFiles（它负责去重/跳过非磁盘文件/逐项入队）。
    */
   const handleDragOver = useCallback((event: React.DragEvent<HTMLDivElement>) => {
+    if (event.dataTransfer.types.includes(INTERNAL_DRAG_MIME)) return
     prepareDropTarget(event)
   }, [])
 
@@ -542,6 +552,7 @@ export function FilesPage() {
       // 必须 preventDefault：否则浏览器会尝试导航到被拖进来的文件
       event.preventDefault()
       if (serial === null) return
+      if (event.dataTransfer.types.includes(INTERNAL_DRAG_MIME)) return
       const files = readDroppedFiles(event)
       if (files.length === 0) return
       void enqueueDroppedFiles(
@@ -558,23 +569,34 @@ export function FilesPage() {
   )
 
   /**
-   * 拖出：设备 → 资源管理器。
+   * 列表内拖动。
    *
-   * 顺序与资源管理器一致：没选中就先选中这一行（replace），再按 dragOutTargets
-   * 给出的路径集合发起拖出（已多选时拖整个选中集）。
-   *
-   * **必须 preventDefault()**：Electron 的 startDrag 只能由主进程发起，
-   * 浏览器默认的拖拽必须取消——否则会同时发生「拖一个空 HTML 元素」和「主进程拖真文件」。
+   * 不调用拖出下载：以前 dragstart 立刻 pull 到临时目录，用户只是想把文件拖进文件夹也会开始下载。
+   * 这里只把路径放进 dataTransfer。松开在文件夹上时由 handleDropOnFolder 移动。
    */
   const handleDragStartRow = useCallback(
     (entry: FileEntry, event: React.DragEvent<HTMLDivElement>) => {
-      event.preventDefault()
       if (serial === null) return
       const targets = dragOutTargets(entry, current.selected, current.cwd)
       if (targets.selectFirst) dispatch(serial, { type: 'select', name: entry.name, mode: 'replace' })
-      void dragOut(serial, targets.paths)
+      event.dataTransfer.effectAllowed = 'move'
+      const payload = encodeInternalDrag(targets.paths)
+      event.dataTransfer.setData(INTERNAL_DRAG_MIME, payload)
+      event.dataTransfer.setData('text/plain', payload)
     },
-    [serial, current.selected, current.cwd, dispatch, dragOut],
+    [serial, current.selected, current.cwd, dispatch],
+  )
+
+  const handleDropOnFolder = useCallback(
+    (entry: FileEntry, event: React.DragEvent<HTMLDivElement>) => {
+      if (serial === null) return
+      const dest = folderDropDir(entry, current.cwd)
+      if (dest === null) return
+      const sources = decodeInternalDrag(event.dataTransfer.getData(INTERNAL_DRAG_MIME))
+      if (sources.length === 0 || !canMoveInto(sources, dest)) return
+      void moveEntries(serial, sources, dest).then(() => { void refresh(serial) })
+    },
+    [serial, current.cwd, moveEntries, refresh],
   )
 
   /** 新建文件夹：打开输入框；提交由对话框负责。 */
@@ -596,13 +618,12 @@ export function FilesPage() {
    * 取事实失败（例如整批都被拒绝）时不打开确认框 —— 宁可什么都不发生，
    * 也不弹一个信息不全的确认框让用户盲删。
    */
-  const handleDelete = useCallback(async () => {
+  const handleDelete = useCallback(() => {
     if (serial === null) return
-    const targets = selectedTargets()
-    if (targets.length === 0) { setQueueNotice(t('op.noSelection')); return }
-    const code = await prepareDelete(serial, targets)
-    if (code !== null) setQueueNotice(errorText(code))
-  }, [serial, selectedTargets, prepareDelete])
+    const picks = selectedPicks()
+    if (picks.length === 0) { setQueueNotice(t('op.noSelection')); return }
+    prepareDelete(picks)
+  }, [serial, selectedPicks, prepareDelete])
 
   /*
    * 全选（R2-2：多选功能早就实现了，但界面上没有任何入口 —— 用户直接问「多选在哪里」）。
@@ -798,7 +819,7 @@ export function FilesPage() {
         ready
         onCreateFolder={handleNewFolder}
         onRename={handleRename}
-        onDelete={() => { void handleDelete() }}
+        onDelete={handleDelete}
         onCopyTo={handleCopyTo}
         onMoveTo={handleMoveTo}
         onDownload={() => { void handleDownload() }}
@@ -946,6 +967,7 @@ export function FilesPage() {
           onDragOver={handleDragOver}
           onDrop={handleDrop}
           onDragStartRow={handleDragStartRow}
+          onDropOnFolder={handleDropOnFolder}
           onContextMenuRow={handleContextMenuRow}
         />
       </div>

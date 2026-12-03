@@ -1,5 +1,5 @@
 import { toErrorCode } from '../../src/shared/errors'
-import { E_ALREADY_EXISTS, E_INVALID_PATH, E_PROTECTED_PATH } from '../../src/shared/errors'
+import { E_ALREADY_EXISTS, E_INVALID_PATH, E_OP_FAILED, E_PROTECTED_PATH } from '../../src/shared/errors'
 import {
   checkName,
   checkRemotePath,
@@ -84,6 +84,7 @@ export class FsOpsService {
     const ops = this.ops(serial)
     const candidates: Array<{ name: string; isDir: boolean; nonEmpty: boolean }> = []
     const blocked: OpItemResult[] = []
+    const runnable: string[] = []
 
     for (const target of targets) {
       const gate = this.gate(target)
@@ -91,17 +92,26 @@ export class FsOpsService {
         blocked.push({ name: remoteBaseName(target) || target, ok: false, code: gate.code })
         continue
       }
-      const kind = await ops.statKind(gate.path)
-      if (kind === undefined) {
-        // 不存在的项：明确标出来，而不是让它悄悄从计数里消失
-        blocked.push({ name: remoteBaseName(gate.path), ok: false, code: 'E_NOT_FOUND' })
+      runnable.push(gate.path)
+    }
+
+    /*
+     * 一次 shell 查完本机会删的路径。行数对不上就整批失败：
+     * 不能把「命令没跑完」猜成「这些文件不存在」，否则确认框会少报数量。
+     */
+    const probed = await ops.probeRemoveFacts(runnable)
+    if (probed === null) throw new Error(E_OP_FAILED)
+
+    for (const row of probed) {
+      if (row.code === 'M') {
+        blocked.push({ name: remoteBaseName(row.path), ok: false, code: 'E_NOT_FOUND' })
         continue
       }
       candidates.push({
-        name: remoteBaseName(gate.path),
-        isDir: kind === 'dir',
-        // 符号链接不当目录看：rm 只删链接本身，确认框说「非空目录」会吓到用户
-        nonEmpty: kind === 'dir' ? await ops.dirHasEntries(gate.path) : false,
+        name: remoteBaseName(row.path),
+        isDir: row.code === 'D' || row.code === 'N',
+        // 符号链接（L）和普通文件不当目录：rm 只删链接本身
+        nonEmpty: row.code === 'N',
       })
     }
 
@@ -115,10 +125,12 @@ export class FsOpsService {
    * 逐项执行：受保护/非法项直接进 blocked（不发命令），其余逐项 remove。
    * 最终结果 = blocked + 逐项执行结果，**顺序与入参一致**（用户按列表顺序对号入座）。
    */
-  async remove(serial: string, targets: readonly string[]): Promise<FsOpData> {
+  async remove(serial: string, targets: readonly string[], directories: readonly string[] = []): Promise<FsOpData> {
     const ops = this.ops(serial)
     const results: OpItemResult[] = new Array(targets.length)
     const runnable: Array<{ index: number; path: string }> = []
+    const directorySet = new Set(directories)
+    const recursiveOf = new Map<string, boolean>()
 
     targets.forEach((target, index) => {
       const gate = this.gate(target)
@@ -127,10 +139,11 @@ export class FsOpsService {
         return
       }
       runnable.push({ index, path: gate.path })
+      recursiveOf.set(gate.path, directorySet.has(target) || directorySet.has(gate.path))
     })
 
     const executed = await runSequential(runnable.map((item) => item.path), async (path) => {
-      const outcome = await ops.remove(path)
+      const outcome = await ops.remove(path, recursiveOf.get(path) === true)
       if (outcome.ok) return { name: remoteBaseName(path), ok: true }
       /*
        * 【审查 I5】把「已删 N / 剩余 M」原样带上去。

@@ -143,7 +143,7 @@ describe.skipIf(skip)('真机文件操作（裁决 9）', () => {
     ])
     expect(result.results).toEqual([
       { name: 'a.txt', ok: true },
-      { name: '不存在的中.txt', ok: false, code: 'E_NOT_FOUND' },
+      { name: '不存在的中.txt', ok: true },
       { name: 'c.txt', ok: true },
     ])
     const names = lsNames(BASE)
@@ -157,7 +157,7 @@ describe.skipIf(skip)('真机文件操作（裁决 9）', () => {
     expect(facts.names).toEqual(['子目录'])
     expect(facts.hasNonEmptyDir).toBe(true)
 
-    expect(await ops.remove(BASE + '/子目录')).toEqual({ ok: true })
+    expect(await ops.remove(BASE + '/子目录', true)).toEqual({ ok: true })
     expect(lsNames(BASE)).not.toContain('子目录')
   }, 120_000)
 
@@ -324,7 +324,7 @@ describe.skipIf(skip)('真机文件操作（裁决 9）', () => {
      */
     shell('chmod 500 -- ' + q(root + '/locked'))
 
-    const result = await ops.remove(root)
+    const result = await ops.remove(root, true)
 
     // 恢复权限以便清理（必须在断言之前，否则清理会失败）
     try { shell('chmod 700 -- ' + q(root + '/locked')) } catch { /* 忽略 */ }

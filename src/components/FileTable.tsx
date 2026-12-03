@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useRef } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { Folder, FileText, Link2, ArrowUp, ArrowDown } from 'lucide-react'
 import type { FileEntry } from '@shared/types'
 import { ROW_HEIGHT, formatMtime, formatSize, isMetaKnown, isOpenKey, selectModeOf, type EmptyReason, type SelectMode, type SortDir, type SortKey } from '@shared/file-view'
 import { rowClassName } from '@shared/file-row'
+import { INTERNAL_DRAG_MIME } from '@shared/drag'
 import { isPrimaryPointerButton } from '@shared/context-menu'
 import { errorText, t, tf } from '@shared/i18n'
 
@@ -88,10 +89,19 @@ export interface FileTableProps {
    * （它会尝试拖动一个 HTML 元素，最后什么也拖不出去）必须被取消。
    */
   onDragStartRow: (entry: FileEntry, event: React.DragEvent<HTMLDivElement>) => void
+  /**
+   * 拖到某个文件夹上松开。只在目标是目录时由行自己调用。
+   * 列表内拖动不走下载。
+   */
+  onDropOnFolder: (entry: FileEntry, event: React.DragEvent<HTMLDivElement>) => void
 }
 
 export function FileTable(props: FileTableProps) {
   const parentRef = useRef<HTMLDivElement | null>(null)
+  const [dropName, setDropName] = useState<string | null>(null)
+  /** 按下时这一行已经在选中集里：先别改选择，拖走才不会把多选塌成一项。 */
+  const pendingClick = useRef<string | null>(null)
+  const dragged = useRef(false)
 
   const virtualizer = useVirtualizer({
     count: props.entries.length,
@@ -182,7 +192,27 @@ export function FileTable(props: FileTableProps) {
                       aria-selected={active}
                       /* 拖出：每一行都可以被拖走（目录行也一样 —— adb pull -r 语义由队列决定） */
                       draggable
-                      onDragStart={(event) => { props.onDragStartRow(entry, event) }}
+                      onDragStart={(event) => {
+                        dragged.current = true
+                        props.onDragStartRow(entry, event)
+                      }}
+                      onDragOver={(event) => {
+                        if (!entry.isDir) return
+                        if (!event.dataTransfer.types.includes(INTERNAL_DRAG_MIME)) return
+                        event.preventDefault()
+                        event.stopPropagation()
+                        event.dataTransfer.dropEffect = 'move'
+                        if (dropName !== entry.name) setDropName(entry.name)
+                      }}
+                      onDrop={(event) => {
+                        if (!entry.isDir) return
+                        if (!event.dataTransfer.types.includes(INTERNAL_DRAG_MIME)) return
+                        event.preventDefault()
+                        event.stopPropagation()
+                        setDropName(null)
+                        props.onDropOnFolder(entry, event)
+                      }}
+                      onDragEnd={() => { setDropName(null) }}
                       /*
                        * 只有主键（左键）改变选中项：右键也会先发 mousedown，
                        * 若这里不拦，右键一个多选里的行会先把选择塌缩成 1 项，
@@ -190,7 +220,23 @@ export function FileTable(props: FileTableProps) {
                        */
                       onMouseDown={(event) => {
                         if (!isPrimaryPointerButton(event.button)) return
-                        props.onSelect(entry, selectModeOf(event))
+                        const mode = selectModeOf(event)
+                        if (mode === 'replace' && active) {
+                          pendingClick.current = entry.name
+                          return
+                        }
+                        pendingClick.current = null
+                        props.onSelect(entry, mode)
+                      }}
+                      onMouseUp={() => {
+                        if (dragged.current) {
+                          dragged.current = false
+                          pendingClick.current = null
+                          return
+                        }
+                        if (pendingClick.current !== entry.name) return
+                        pendingClick.current = null
+                        props.onSelect(entry, 'replace')
                       }}
                       /*
                        * 右键：preventDefault 在这里无条件执行（见 props 上的说明），
@@ -222,7 +268,7 @@ export function FileTable(props: FileTableProps) {
                        * outline-none 让鼠标点击不再显示环，focus-visible 的细蓝内描边
                        * 保证 Tab 聚焦仍然看得见（键盘可达性不能跟着一起去掉）。
                        */
-                      className={rowClassName(active)}
+                      className={rowClassName(active, dropName === entry.name)}
                     >
                       {entry.isDir
                         ? <Folder className="h-4 w-4 shrink-0 text-sky-600" aria-hidden="true" />

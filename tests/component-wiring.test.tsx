@@ -98,14 +98,14 @@ describe('终审 I-5：删除确认框必须渲染出事实（OpDialog + DeleteF
     expect(dialogHtml(DIALOG)).toContain(tf('op.delete.count', { count: 5 }))
   })
 
-  it('前 3 个名字逐个出现', () => {
+  it('不列出文件名，也不出现「另有 N 项未列出」', () => {
     const html = dialogHtml(DIALOG)
-    for (const name of ['a.txt', 'dir1', 'b.txt']) expect(html).toContain(name)
-  })
-
-  it('还有更多时显示「另有 N 项未列出」', () => {
-    // count 5 - names 3 = 2
-    expect(dialogHtml(DIALOG)).toContain(tf('op.delete.more', { rest: 2 }))
+    expect(html).not.toContain('a.txt')
+    expect(html).not.toContain('dir1')
+    expect(html).not.toContain('b.txt')
+    expect(html).not.toContain(tf('op.delete.more', { rest: 2 }))
+    // 被拒绝的项只报数量，不逐条列名字
+    expect(html).not.toContain('/sdcard')
   })
 
   it('有非空文件夹时必须出现那句警报', () => {
@@ -427,6 +427,7 @@ function tableHtml(over: { reason: 'error' | 'loading' | 'query' | 'hidden' | 'e
     onDragOver: () => undefined,
     onDrop: () => undefined,
     onDragStartRow: () => undefined,
+    onDropOnFolder: () => undefined,
     onContextMenuRow: () => undefined,
   }))
 }

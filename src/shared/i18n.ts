@@ -177,7 +177,7 @@ const messages: Record<string, string> = {
   'window.maximize': '最大化',
   'window.restore': '还原',
   'window.close': '关闭',
-  'mirror.resetSize': '按当前画面重新计算窗口大小',
+  'mirror.resetSize': '贴合当前画面（自动消除黑边）',
   'mirror.rotate': '切换横竖屏',
   // ---- 托盘（关闭 = 退到后台之后的唯一入口）----
   'tray.show': '显示主界面',
@@ -233,9 +233,13 @@ const messages: Record<string, string> = {
    * 这几条不是装饰 —— 用户是凭它们判断自己有没有选错的。
    */
   'op.delete.title': '确认删除',
-  'op.delete.count': '将删除 {count} 项：',
+  'op.delete.count': '将删除 {count} 项',
+  /*
+   * 确认框不再列名字。这条文案留着，是为了让测试能断言「另有 N 项未列出」没有被渲染出来。
+   * 删掉它，那个断言就只能去找一个不存在的 key，删掉列表也不会红。
+   */
   'op.delete.more': '…另有 {rest} 项未列出',
-  'op.delete.nonEmpty': '其中有非空文件夹，里面的文件会一起被删除，且无法恢复',
+  'op.delete.nonEmpty': '选中里有文件夹，里面的文件会一起被删除，且无法恢复',
   'op.delete.blocked': '{count} 项被安全策略拒绝，不会删除',
   'op.delete.irreversible': '删除后无法恢复，请确认无误',
   'op.result.title': '{ok} 成功 / {failed} 失败',

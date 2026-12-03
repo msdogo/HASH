@@ -448,36 +448,83 @@ export function clampToWorkArea(
 }
 
 /**
- * 「重新计算画面尺寸」：按**当前画面**算出刚好装下它的内容区尺寸（DIP）。
+ * 「重置窗口大小」要动的**是哪一对边**：左右有黑块动宽，上下有黑块动高，都没有就不动。
  *
- * ===== 为什么不能沿用开窗时记下的 defaultSize（用户报的缺陷）=====
- * defaultSize 记的是「投屏成功那一刻」的内容区尺寸。它能消黑边的前提是
- * **画面比例从此没变过**；一旦设备中途转过屏、或开窗时用的是记忆值，
- * 记录值就是旧比例 —— setContentSize 之后 fitRect 只能按比例居中，
- * 于是在上下或左右留下大块黑带，用户看到的就是「点了重置，黑块还在」。
+ * 只修带黑边的那一对，另一维一个像素都不改 —— 用户拉窗口时通常就是想让某个方向
+ * 更长一些，此时那一维已经贴合，再按画面比例整体重算会把他的调整抹掉，
+ * 看起来像「点了重置，白拉了」。
+ */
+export type ResetAxis = 'width' | 'height' | 'none'
+
+/** 黑块判定容差（DIP）：一两个像素是取整抖动，不算黑块，否则每点一次窗口都会微抖。 */
+const BARS_TOLERANCE = 1
+
+/** 收窄后画面至少要留出的边长（DIP）：再小侧边栏按键就挤到点不到了。 */
+const MIN_VIDEO_EXTENT = 120
+
+/**
+ * 按**当前画面**判断窗口多出来的黑块在哪一对方向，只收那一边（DIP）。
  *
- * 所以重置改成现场重算：当前画面比例 → windowFitSize → clampToWorkArea。
- * 结果就是「宽高刚好撑满、零黑边」；屏幕装不下时按比例缩，
- * 比例不变，所以缩完仍然没有黑边。
+ * ===== 黑块怎么来的 =====
+ * 原生子窗口按画面比例在可用区里居中（见 fitRect）：可用区比画面「胖」时左右留黑，
+ * 比画面「瘦」时上下留黑。所以
+ *   可用宽 - 可用高 × 画面比例 > 0  → 左右有黑块
+ *   可用高 - 可用宽 ÷ 画面比例 > 0  → 上下有黑块
+ * 两者互斥（同一组数据不可能同时成立），所以每次只会动一个方向。
+ *
+ * ===== 为什么不用 windowFitSize 直接重算 =====
+ * 那个算式给出的是「原始画面大小」（还带 900 的封顶），会把窗口改成另一个形状，
+ * 连已经贴合的边一起改掉。用户要的是「把黑块去掉」，不是「恢复出厂尺寸」。
  *
  * @param videoWidth  当前画面的物理像素宽（scrcpy 子窗口实测或会话屏参推算）
  * @param videoHeight 当前画面的物理像素高
- * @param workArea    屏幕可用区域（DIP，Electron Display.workAreaSize 就是这个口径）
- * @param frame       窗口边框额外占的宽高（DIP）：无边框窗口也有一圈隐形缩放边框
- * @param maxHeight   窗口高度上限（DIP），防止 4K 设备把窗口撑出屏幕
- * @param ratio       设置页的「投屏窗口大小」档位（1 = 原始大小）
+ * @param size        窗口当前内容区尺寸（DIP，win.getContentSize() 的原值）
+ * @returns 需要改的轴与改完的内容区尺寸；axis 为 'none' 时尺寸原样返回
  */
 export function resetContentSize(
   videoWidth: number,
   videoHeight: number,
-  scaleFactor: number,
-  workArea: { width: number; height: number },
-  frame: { width: number; height: number } = { width: 0, height: 0 },
-  maxHeight = DEFAULT_WINDOW_MAX_HEIGHT,
-  ratio = 1,
-): { width: number; height: number } {
-  const wanted = windowFitSize(videoWidth, videoHeight, scaleFactor, maxHeight, ratio)
-  return clampToWorkArea(wanted, workArea, frame)
+  size: { width: number; height: number },
+): { axis: ResetAxis; width: number; height: number } {
+  const unchanged: { axis: ResetAxis; width: number; height: number } = {
+    axis: 'none',
+    width: size.width,
+    height: size.height,
+  }
+  // 退化输入不猜：画面尺寸未知、或窗口小到没有画面区时，原样返回
+  if (videoWidth <= 0 || videoHeight <= 0 || size.width <= 0 || size.height <= 0) {
+    return unchanged
+  }
+  const usableWidth = size.width - SIDEBAR_WIDTH
+  const usableHeight = size.height - HEADER_HEIGHT
+  if (usableWidth <= 0 || usableHeight <= 0) return unchanged
+
+  const ratio = videoWidth / videoHeight
+  const barsWidth = usableWidth - usableHeight * ratio // > 0 → 左右有黑块
+  const barsHeight = usableHeight - usableWidth / ratio // > 0 → 上下有黑块
+
+  /*
+   * 收窄有下限：窗口再矮也不能把侧边栏那几个按键挤没（MIN_VIDEO_EXTENT 是画面
+   * 至少留出来的边）。这种极小窗口是用户自己拉出来的极端形状，此时宁可留着黑边 ——
+   * 按键点不到比黑边严重得多。
+   */
+  const minWidth = SIDEBAR_WIDTH + MIN_VIDEO_EXTENT
+  const minHeight = HEADER_HEIGHT + MIN_VIDEO_EXTENT
+
+  // 左右有黑块：高度不动，宽度收到画面刚好撑满
+  if (barsWidth > BARS_TOLERANCE) {
+    const width = Math.max(minWidth, Math.round(usableHeight * ratio) + SIDEBAR_WIDTH)
+    if (width >= size.width) return unchanged
+    return { axis: 'width', width, height: size.height }
+  }
+  // 上下有黑块：宽度不动，高度收到画面刚好撑满
+  if (barsHeight > BARS_TOLERANCE) {
+    const height = Math.max(minHeight, Math.round(usableWidth / ratio) + HEADER_HEIGHT)
+    if (height >= size.height) return unchanged
+    return { axis: 'height', width: size.width, height }
+  }
+  // 已经贴合（或只差一两个像素的取整抖动）：什么都不动
+  return unchanged
 }
 
 /**

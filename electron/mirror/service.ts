@@ -257,7 +257,22 @@ export function createMirrorService(deps: MirrorServiceDeps): MirrorService {
     },
 
     async stop(serial: string): Promise<void> {
+      /*
+       * 主动停止**也要**推 exited。
+       *
+       * 窗口归谁管：宿主窗口是 mirrorWindows 建的，而它只认 mirror:started /
+       * 其它事件（main.ts 的 emit 里 started → open、其余 → close）。shutdown
+       * 刻意不推事件，于是「用户点停止」整条链上没有任何人关窗口 —— scrcpy
+       * 进程没了，黑框还留在桌面上显示「正在等待设备画面出现」；再点投屏时
+       * service 正常起了新进程，窗口管理器却因为 entries 里那条旧 entry 还在
+       * 而直接 focus 早退，新的 scrcpy 窗口永远没人去嵌入（停在 -32000,-32000）。
+       *
+       * 用 had 判断而不是无条件推：stop 一台没在投屏的设备是安全空操作，
+       * 推一条 exited 会让渲染层收到不存在会话的结束事件（无谓的噪声）。
+       */
+      const had = sessions.has(serial)
       await shutdown(serial)
+      if (had) deps.emit({ kind: 'exited', serial, code: null })
     },
 
     list(): MirrorSession[] {

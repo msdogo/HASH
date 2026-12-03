@@ -3,7 +3,7 @@ import type { OpItemResult } from '@shared/fs-ops'
 import { EMPTY_OP_STATE, opReducer, summarizeWithBlocked, type OpAction, type OpState } from '@shared/op-view'
 import { toErrorCode } from '@shared/errors'
 import { runDownload } from '@shared/download-flow'
-import { makePrepareDelete } from '@shared/delete-flow'
+import { makePrepareDelete, type DeletePick } from '@shared/delete-flow'
 
 /**
  * 文件操作状态与调用（任务 9）。
@@ -12,8 +12,7 @@ import { makePrepareDelete } from '@shared/delete-flow'
  * 1. **状态机在 shared/op-view**（有单测），这里只做「调 IPC + 派发 action」；
  * 2. 每个操作先等结果，再统一 finish —— 界面在任何时刻只有一个「正在跑」的操作，
  *    避免用户连点导致同一批文件被操作两次；
- * 3. 删除**必须先取事实**（removeFacts）再打开确认框：拿不到事实就不打开，
- *    这是裁决 1 的硬约束在渲染层的落点。
+ * 3. 删除确认用当前列表立刻算好数量和「有没有文件夹」，不再为了弹框去 stat / ls。
  */
 
 /** 逐项结果数据（与主进程 FsOpData 同构）。 */
@@ -27,9 +26,9 @@ interface OpStoreState extends OpState {
   open: (action: OpAction) => void
   close: () => void
   dismissSummary: () => void
-  /** 取删除事实并打开确认框；失败返回错误码且不打开（不允许盲删）。 */
-  prepareDelete: (serial: string, targets: string[]) => Promise<string | null>
-  remove: (serial: string, targets: string[]) => Promise<void>
+  /** 用当前列表打开删除确认框。返回 null 表示框已经打开。 */
+  prepareDelete: (items: readonly DeletePick[]) => null
+  remove: (serial: string, targets: string[], directories: string[]) => Promise<void>
   mkdir: (serial: string, dir: string, name: string) => Promise<void>
   rename: (serial: string, from: string, name: string) => Promise<void>
   copy: (serial: string, sources: string[], dstDir: string) => Promise<void>
@@ -48,9 +47,8 @@ export const useOpStore = create<OpStoreState>((set, get) => {
    * 失败/抛异常时零调用。这里只剩一行注入。
    */
   const prepareDeleteWith = makePrepareDelete({
-    removeFacts: (input) => window.api.fs.removeFacts(input),
-    openConfirm: (facts, targets) => {
-      get().open({ type: 'openConfirm', kind: 'delete', targets, facts })
+    openConfirm: (facts, targets, directories) => {
+      get().open({ type: 'openConfirm', kind: 'delete', targets, facts, directories })
     },
   })
 
@@ -83,17 +81,15 @@ export const useOpStore = create<OpStoreState>((set, get) => {
     dismissSummary: () => { set((state) => opReducer(state, { type: 'dismissSummary' })) },
 
     /**
-     * 取删除事实并打开确认框。
+     * 打开删除确认框。
      *
-     * 顺序不能反：**先取事实，再开框**。反过来的话界面会先弹一个「正在计算…」的空白框，
-     * 而那正是用户可能顺手点确认的瞬间 —— 裁决 1 要的「列清单再确认」就落空了。
-     * 顺序本身由 shared/delete-flow.ts 的结构保证（事实拿到之前没有第二个出口），
-     * 并由 tests/delete-flow.test.ts 的行为断言压住。
+     * 数量和「有没有文件夹」来自当前列表，本机就算完。
+     * 受保护路径仍会被标成不会删除。
      */
-    prepareDelete: (serial, targets) => prepareDeleteWith(serial, targets),
+    prepareDelete: (items) => prepareDeleteWith(items),
 
-    remove: async (serial, targets) => {
-      await run(async () => window.api.fs.remove({ serial, targets }))
+    remove: async (serial, targets, directories) => {
+      await run(async () => window.api.fs.remove({ serial, targets, directories }))
     },
 
     mkdir: async (serial, dir, name) => {

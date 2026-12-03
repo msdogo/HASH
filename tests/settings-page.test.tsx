@@ -420,6 +420,7 @@ describe('R2-2 多选入口：工具条「全选」按钮', () => {
     expect(t('files.selectHint')).toContain('Ctrl')
     expect(t('files.selectHint')).toContain('Shift')
   })
+
 })
 
 /* ============ R6：工具条右端的搜索框（渲染期门禁） ============ */

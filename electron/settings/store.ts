@@ -423,8 +423,12 @@ export function createSettingsStore(deps: SettingsStoreDeps): SettingsStore {
     const map = readMirrorSizes()
     if (map === undefined) return
     /*
-     * 省略 orientation = 两个朝向都忘掉（「重置窗口大小」走这条）：
-     * 只清当前朝向的话，用户重置后转一次屏又变回他手拉的大窗口，重置像没生效。
+     * 省略 orientation = 两个朝向都忘掉。
+     *
+     * 「重置窗口大小」**不再**走这条：重置现在算一次手动调整，会把重算后的
+     * 尺寸写进当前朝向的记忆（见 electron/mirror/window.ts 的 resetSize）——
+     * 清掉记忆的话，用户重置后转一次屏再转回来，看到的又是他手拉的那个尺寸，
+     * 重置像没生效。整台设备的记忆要作废时才用省略参数的写法。
      */
     const prefix = trimmed + '|'
     const next: Record<string, unknown> = {}
