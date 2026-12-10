@@ -210,7 +210,7 @@ describe('转屏前先按旧朝向补写记忆', () => {
   })
 
   it('补写发生在切朝向之前（切完 orientationFor 就是新朝向了）', () => {
-    const flushAt = source.indexOf('flushSizeMemory()\n              entry.session.screen = screenSize')
+    const flushAt = source.indexOf('flushSizeMemory()\n            entry.session.screen = screenSize')
     expect(flushAt).toBeGreaterThan(-1)
   })
 

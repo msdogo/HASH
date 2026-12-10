@@ -786,6 +786,13 @@ export interface DshApi {
      * 这个操作把窗口退回「刚好装下画面」的初始尺寸，常用于"调乱了想恢复"。
      */
     resetSize(payload: MirrorStopInput): Promise<IpcResult<void>>
+    /**
+     * 点旋转后、真正发 adb 之前调用。
+     * 主进程抓当前画面、等渲染层画完、再藏起投屏子窗口。
+     */
+    prepareRotation(payload: MirrorStopInput): Promise<IpcResult<void>>
+    /** 转屏命令失败时撤掉遮罩，避免画面一直被冻帧盖住。 */
+    cancelRotation(payload: MirrorStopInput): Promise<IpcResult<void>>
     /** 订阅会话变化；返回退订函数。 */
     onChanged(callback: (event: MirrorEvent) => void): Unsubscribe
     /**

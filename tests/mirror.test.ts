@@ -44,6 +44,11 @@ describe('buildScrcpyArgs', () => {
     expect(args.some((a) => a.startsWith('--render-driver'))).toBe(false)
   })
 
+  it('不关窗口宽高比锁（关掉之后 scrcpy 把横画面画进竖窗口，看起来先变小）', () => {
+    const args = buildScrcpyArgs({ serial: 'ABC123', token: 't1', maxSize: DEFAULT_MAX_SIZE })
+    expect(args).not.toContain('--no-window-aspect-ratio-lock')
+  })
+
   it('带 --no-audio', () => {
     const args = buildScrcpyArgs({ serial: 'ABC123', token: 't1', maxSize: DEFAULT_MAX_SIZE })
     expect(args).toContain('--no-audio')

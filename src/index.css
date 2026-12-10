@@ -39,3 +39,24 @@ body {
 ::-webkit-scrollbar-button {
   display: none;
 }
+
+/*
+ * 全屏转屏：冻帧绕中心旋到新 fitRect。
+ * transform / filter / opacity 都在合成层上，不碰窗口尺寸。
+ */
+@keyframes mirror-spin {
+  0% {
+    transform: none;
+    filter: blur(0px);
+    opacity: 1;
+  }
+  40% {
+    filter: blur(6px);
+    opacity: 0.9;
+  }
+  100% {
+    transform: var(--mirror-spin);
+    filter: blur(0px);
+    opacity: 1;
+  }
+}

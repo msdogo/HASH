@@ -3,6 +3,18 @@ import { Minus, Square, Copy, X } from 'lucide-react'
 import { t } from '@shared/i18n'
 
 /**
+ * 顶栏按钮不参与 Tab 焦点。
+ *
+ * frame:false 的窗口一打开，浏览器会把焦点放到第一个可聚焦按钮上。
+ * 重置按钮在序列号到达之前是禁用的，于是焦点落在「最小化」上，
+ * Windows 把它画成一块灰底，看起来像一直被选中。
+ */
+const CHROME_BUTTON = {
+  tabIndex: -1 as const,
+  style: { WebkitAppRegion: 'no-drag' } as React.CSSProperties,
+}
+
+/**
  * 窗口右上角的三个按钮（最小化 / 最大化↔还原 / 关闭）。
  *
  * ===== 为什么必须自己做 ===== 
@@ -37,6 +49,19 @@ export interface WindowControlsProps {
 export function WindowControls(props: WindowControlsProps = {}) {
   const allowMaximize = props.allowMaximize ?? true
   const [maximized, setMaximized] = useState(props.initial?.maximized ?? false)
+  /*
+   * 悬停不用 CSS :hover。
+   *
+   * frame:false 加上顶栏 app-region:drag 时，Chromium 会把「最小化」卡在
+   * :hover 上，灰底一直不退。改成鼠标事件自己记，离开或窗口失焦就清掉。
+   */
+  const [hot, setHot] = useState<'min' | 'max' | 'close' | null>(null)
+
+  useEffect(() => {
+    const clear = (): void => { setHot(null) }
+    window.addEventListener('blur', clear)
+    return () => { window.removeEventListener('blur', clear) }
+  }, [])
 
   useEffect(() => {
     /*
@@ -53,16 +78,23 @@ export function WindowControls(props: WindowControlsProps = {}) {
     <div className="flex h-full items-stretch">
       <button
         type="button"
+        {...CHROME_BUTTON}
         onClick={() => { void window.api.window.minimize() }}
         title={t('window.minimize')}
         aria-label={t('window.minimize')}
-        className="flex w-10 items-center justify-center text-neutral-600 hover:bg-neutral-200 hover:text-neutral-900"
+        className={
+          'flex w-10 items-center justify-center bg-transparent text-neutral-600 outline-none focus:bg-transparent ' +
+          (hot === 'min' ? 'bg-neutral-200 text-neutral-900' : '')
+        }
+        onMouseEnter={() => { setHot('min') }}
+        onMouseLeave={() => { setHot((cur) => (cur === 'min' ? null : cur)) }}
       >
         <Minus className="h-3.5 w-3.5" aria-hidden="true" />
       </button>
       {allowMaximize && (
       <button
         type="button"
+        {...CHROME_BUTTON}
         onClick={() => {
           void window.api.window.toggleMaximize().then((result) => {
             if (result.ok) setMaximized(result.data)
@@ -70,7 +102,12 @@ export function WindowControls(props: WindowControlsProps = {}) {
         }}
         title={maximized ? t('window.restore') : t('window.maximize')}
         aria-label={maximized ? t('window.restore') : t('window.maximize')}
-        className="flex w-10 items-center justify-center text-neutral-600 hover:bg-neutral-200 hover:text-neutral-900"
+        className={
+          'flex w-10 items-center justify-center bg-transparent text-neutral-600 outline-none focus:bg-transparent ' +
+          (hot === 'max' ? 'bg-neutral-200 text-neutral-900' : '')
+        }
+        onMouseEnter={() => { setHot('max') }}
+        onMouseLeave={() => { setHot((cur) => (cur === 'max' ? null : cur)) }}
       >
         {maximized
           ? <Copy className="h-3 w-3" aria-hidden="true" />
@@ -79,10 +116,16 @@ export function WindowControls(props: WindowControlsProps = {}) {
       )}
       <button
         type="button"
+        {...CHROME_BUTTON}
         onClick={() => { void window.api.window.close() }}
         title={t('window.close')}
         aria-label={t('window.close')}
-        className="flex w-10 items-center justify-center text-neutral-600 hover:bg-red-500 hover:text-white"
+        className={
+          'flex w-10 items-center justify-center bg-transparent text-neutral-600 outline-none hover:bg-red-500 hover:text-white focus:bg-transparent ' +
+          (hot === 'close' ? 'bg-red-500 text-white' : '')
+        }
+        onMouseEnter={() => { setHot('close') }}
+        onMouseLeave={() => { setHot((cur) => (cur === 'close' ? null : cur)) }}
       >
         <X className="h-3.5 w-3.5" aria-hidden="true" />
       </button>

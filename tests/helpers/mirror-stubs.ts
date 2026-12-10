@@ -19,6 +19,8 @@ export function stubMirrorDeps(): {
   mirror: MirrorService
   emitMirror: () => void
   resetMirrorSize: (event: unknown, serial: string) => void
+  prepareRotation: (event: unknown, serial: string) => Promise<void> | void
+  cancelRotation: (event: unknown, serial: string) => void
 } {
   const keys: KeyService = {
     press: async (_serial: string, _key: DeviceKey): Promise<void> => undefined,
@@ -64,5 +66,7 @@ export function stubMirrorDeps(): {
      * 那些测试的正文才不会被无关样板淹没，同时仍然是一份显式依赖。
      */
     resetMirrorSize: (): void => undefined,
+    prepareRotation: async (): Promise<void> => undefined,
+    cancelRotation: (): void => undefined,
   }
 }
