@@ -1090,6 +1090,8 @@ app.whenReady().then(async () => {
    * 所以这里不需要额外校验 —— 传一个乱写的 serial 进来也不会影响别的窗口。
    */
   resetMirrorSize: (_event, serial) => { mirrorWindows.resetSize(serial) },
+  prepareRotation: (_event, serial) => mirrorWindows.prepareRotation(serial),
+  cancelRotation: (_event, serial) => { mirrorWindows.cancelRotation(serial) },
             closeWindowOf: (event) => {
               const win = windowOfEvent(event)
               // 关窗口 → 没有窗口了才 window-all-closed → quit。关设置窗口不会退出程序。

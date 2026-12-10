@@ -56,6 +56,26 @@ function parseVersion(output: string): string | null {
   return m === null ? null : m[1]
 }
 
+/**
+ * scrcpy 子进程的环境变量。
+ *
+ * Windows 上一次鼠标点击还会被 SDL 再模拟成一次触摸。scrcpy 两条都注入，
+ * 点一个图标时另一个位置也会被点到。只关这一条。
+ *
+ * 不能同时关 SDL_TOUCH_MOUSE_EVENTS：很多点击在 Windows 上只以触摸消息进来，
+ * 靠它才变成鼠标事件并更新窗口焦点。关掉之后焦点不再跟着光标，点哪里都不稳。
+ */
+export function scrcpyProcessEnv(
+  adbPath: string,
+  base: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  return {
+    ...base,
+    ADB: adbPath,
+    SDL_MOUSE_TOUCH_EVENTS: '0',
+  }
+}
+
 export interface StartScrcpyDeps {
   /** scrcpy.exe 绝对路径。 */
   scrcpyPath: string
@@ -88,7 +108,7 @@ export interface ScrcpyHandle {
  * @returns 句柄；子进程闸门已关闭（应用正在退出）时返回 null。
  */
 export function startScrcpy(deps: StartScrcpyDeps): ScrcpyHandle | null {
-  const env = { ...process.env, ADB: deps.adbPath }
+  const env = scrcpyProcessEnv(deps.adbPath)
   const child = spawnTracked(deps.scrcpyPath, deps.args, {
     env,
     windowsHide: true,

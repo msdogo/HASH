@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState } from 'react'
+import { flushSync } from 'react-dom'
 import { MirrorSidebar } from './MirrorSidebar'
 import { errorText, t, tf } from '@shared/i18n'
 import type { DeviceKey } from '@shared/device-key'
-import type { MirrorDragFrame, MirrorEvent } from '@shared/mirror'
+import type { MirrorDragFrame, MirrorEvent, MirrorSpinMotion } from '@shared/mirror'
 import { WindowControls } from './WindowControls'
 import { useDeviceStore } from '@/store/deviceStore'
 import { deviceLabel } from '@shared/device-view'
@@ -79,6 +80,8 @@ export function MirrorWindow(props: MirrorWindowProps = {}) {
    * 不需要跟 ready/notice 联动。
    */
   const [dragFrame, setDragFrame] = useState('')
+  const [frameMotion, setFrameMotion] = useState<MirrorDragFrame['motion']>()
+  const [spin, setSpin] = useState<MirrorSpinMotion>()
 
   /*
    * 会话状态：主进程推 started/exited/failed。
@@ -101,6 +104,11 @@ export function MirrorWindow(props: MirrorWindowProps = {}) {
     return off
   }, [serial])
 
+  useEffect(() => {
+    const active = document.activeElement
+    if (active instanceof HTMLButtonElement) active.blur()
+  }, [])
+
   /*
    * 拖拽冻结帧：主进程推、这里只负责显示与撤销。
    *
@@ -111,7 +119,11 @@ export function MirrorWindow(props: MirrorWindowProps = {}) {
   useEffect(() => {
     if (!window.api?.mirror) return
     const off = window.api.mirror.onDragFrame((frame: MirrorDragFrame) => {
-      setDragFrame(frame.dataUrl)
+      flushSync(() => {
+        setDragFrame(frame.dataUrl)
+        setFrameMotion(frame.dataUrl === '' ? undefined : frame.motion)
+        setSpin(frame.dataUrl !== '' && frame.motion === 'spin' ? frame.spin : undefined)
+      })
     })
     return off
   }, [])
@@ -164,9 +176,18 @@ export function MirrorWindow(props: MirrorWindowProps = {}) {
     if (serial === '' || rotating) return
     setRotating(true)
     try {
+      /*
+       * 先通知投屏窗口盖上冻帧并藏起画面，再发 adb。
+       * 顺序反了的话，scrcpy 会先把画面缩成半截，用户看到的是缩一下再切窗。
+       */
+      const armed = await window.api.mirror.prepareRotation({ serial })
       const result = await window.api.device.rotate({ serial })
-      if (!result.ok) setNotice(errorText(result.error))
-      else setNotice('')
+      if (!result.ok) {
+        if (armed.ok) await window.api.mirror.cancelRotation({ serial })
+        setNotice(errorText(result.error))
+      } else {
+        setNotice('')
+      }
     } finally {
       setRotating(false)
     }
@@ -240,6 +261,8 @@ export function MirrorWindow(props: MirrorWindowProps = {}) {
             */}
           <button
             type="button"
+            tabIndex={-1}
+            style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}
             onClick={() => { void resetSize() }}
             disabled={serial === ''}
             title={t('mirror.resetSize')}
@@ -284,19 +307,44 @@ export function MirrorWindow(props: MirrorWindowProps = {}) {
             * 冻结帧：拖拽期间视频子窗口被隐藏，这块地方会露出黑底 + 下面那行提示。
             * 主进程在隐藏**之前**抓了一帧真实画面，这里铺上去。
             *
-            * object-contain 而不是 cover：scrcpy 的画面按宽高比居中、四周留黑边
-            * （与 fitRect 的口径一致），用 cover 会在拖拽的那一瞬间把画面裁边，
-            * 松手后又变回来 —— 那一下比黑屏更像「坏了」。
-            *
-            * 尺寸用绝对定位铺满整块画面区（不是按视频比例摆），因为这块区域就是
-            * 主进程算 fitRect 的依据：留黑边的地方本来就该是黑的。
-            */}
-          {dragFrame !== '' && (
+             * 拖顶栏用 object-contain：与 fitRect 留黑边一致。
+             * 转屏另加一层模糊底；清晰帧保持原比例，或在全屏时按 CSS 旋到新 fitRect。
+             */}
+          {dragFrame !== '' && (frameMotion === 'still' || frameMotion === 'spin') && (
+            /*
+             * 模糊底只作气氛，不承担形状。清晰帧不再用 object-cover
+             * 把竖图硬撑满横屏。
+             */
             <img
               src={dragFrame}
               alt=""
               aria-hidden="true"
-              className="pointer-events-none absolute inset-0 h-full w-full object-contain"
+              className="mirror-frame-blur pointer-events-none absolute inset-0 h-full w-full scale-110 object-cover opacity-50 blur-2xl"
+            />
+          )}
+          {dragFrame !== '' && frameMotion === 'spin' && spin !== undefined && (
+            <img
+              src={dragFrame}
+              alt=""
+              aria-hidden="true"
+              className="mirror-frame-sharp pointer-events-none absolute will-change-transform"
+              style={{
+                left: spin.from.x,
+                top: spin.from.y,
+                width: spin.from.width,
+                height: spin.from.height,
+                transformOrigin: 'center center',
+                ['--mirror-spin' as string]: `translate(${spin.dx}px, ${spin.dy}px) rotate(${spin.degrees}deg) scale(${spin.scale})`,
+                animation: `mirror-spin ${spin.durationMs}ms cubic-bezier(0.16, 1, 0.3, 1) both`,
+              }}
+            />
+          )}
+          {dragFrame !== '' && frameMotion !== 'spin' && (
+            <img
+              src={dragFrame}
+              alt=""
+              aria-hidden="true"
+              className="mirror-frame-sharp pointer-events-none absolute inset-0 h-full w-full object-contain"
             />
           )}
           {/*

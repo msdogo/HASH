@@ -232,6 +232,21 @@ export type MirrorEvent =
  * DComp 视觉树 —— 实测建出来的 STATIC 覆盖层 z 序确实在视频窗口之上、
  * IsWindowVisible 也是 true，但屏幕上一片黑。
  */
+/**
+ * 全屏转屏时，渲染层用 CSS 把冻帧从旧 fitRect 旋到新 fitRect。
+ *
+ * 坐标是画面区里的 CSS 像素（不含顶栏）。主进程算好，渲染层只负责播放。
+ */
+export interface MirrorSpinMotion {
+  durationMs: number
+  /** 顺时针为正。竖→横为 90，横→竖为 -90。 */
+  degrees: number
+  dx: number
+  dy: number
+  scale: number
+  from: Rect
+}
+
 export interface MirrorDragFrame {
   /**
    * 冻结帧（JPEG data URL）。**空串表示解冻**：把这张图撤掉。
@@ -240,6 +255,14 @@ export interface MirrorDragFrame {
    * JPEG 质量 80 大约 60~120KB，转码与传输都在几毫秒量级，而它只显示一次。
    */
   dataUrl: string
+  /**
+   * 转屏遮罩。缺省 = 拖顶栏冻帧（按比例居中，不模糊、不旋转）。
+   *
+   * still：模糊底 + 原比例静帧。窗口模式淡出淡入时用，不用竖图硬撑满横屏。
+   * spin：全屏外框不动，CSS 把这一帧旋到新朝向的 fitRect。
+   */
+  motion?: 'still' | 'spin'
+  spin?: MirrorSpinMotion
 }
 
 /** 侧边栏宽度（CSS 像素 = DIP；MirrorWindow.tsx 的 w-14 必须与它一致）。 */
@@ -701,6 +724,66 @@ export const MIRROR_SIZE_MEMORY_DEBOUNCE_MS = 400
 export function sameOrientation(a: ScreenSize, b: ScreenSize): boolean {
   if (a.width <= 0 || a.height <= 0 || b.width <= 0 || b.height <= 0) return true
   return isPortraitScreen(a) === isPortraitScreen(b)
+}
+
+/**
+ * 子窗口这块尺寸是不是「上一帧画面转了 90 度」，而不是还在 resize 的半截。
+ *
+ * scrcpy 转屏时会先把自己的窗口改成中间尺寸，面积会明显变小。
+ * 那种样本不能拿来重排宿主，否则窗口会先缩一下再撑开，看起来抖了一次。
+ * 转完之后面积和原来接近（只是宽高对调），所以用面积比卡在 0.5～2。
+ */
+export function isPlausibleRotation(previous: ScreenSize, next: ScreenSize): boolean {
+  if (sameOrientation(previous, next)) return false
+  if (previous.width < 320 || previous.height < 320 || next.width < 320 || next.height < 320) return false
+  const previousArea = previous.width * previous.height
+  if (previousArea <= 0) return false
+  const ratio = (next.width * next.height) / previousArea
+  return ratio >= 0.5 && ratio <= 2
+}
+
+/**
+ * 全屏 CSS 旋转的方向。
+ *
+ * 设备没把传感器方向传上来，只知道宽高对调。方向固定成「竖→横顺时针、横→竖逆时针」，
+ * 同一次转屏不会忽左忽右。同朝向（分屏、导航栏）不转。
+ */
+export function rotationDegrees(
+  from: { width: number; height: number },
+  to: { width: number; height: number },
+): number {
+  if (from.width <= 0 || from.height <= 0 || to.width <= 0 || to.height <= 0) return 0
+  const fromPortrait = from.height >= from.width
+  const toPortrait = to.height >= to.width
+  if (fromPortrait === toPortrait) return 0
+  return fromPortrait ? 90 : -90
+}
+
+/**
+ * 把旧画面矩形旋到新 fitRect 需要的平移、角度和缩放。
+ *
+ * 元素先摆在 from 上，transform-origin 在中心。±90° 之后宽高对调，
+ * 再乘 scale，中心再平移 (dx, dy)，视觉外框就和 to 重合。
+ * 全屏 SW_SHOW 时原生子窗口已经 MoveWindow 到同一个 to，两层对齐。
+ */
+export function spinPose(from: Rect, to: Rect): { degrees: number; dx: number; dy: number; scale: number } {
+  const degrees = rotationDegrees(from, to)
+  const fromCx = from.x + from.width / 2
+  const fromCy = from.y + from.height / 2
+  const toCx = to.x + to.width / 2
+  const toCy = to.y + to.height / 2
+  const swapped = degrees === 90 || degrees === -90
+  const basisW = swapped ? from.height : from.width
+  const basisH = swapped ? from.width : from.height
+  const scaleW = basisW > 0 ? to.width / basisW : 1
+  const scaleH = basisH > 0 ? to.height / basisH : 1
+  const scale = Math.min(scaleW, scaleH)
+  return {
+    degrees,
+    dx: toCx - fromCx,
+    dy: toCy - fromCy,
+    scale: Number.isFinite(scale) && scale > 0 ? scale : 1,
+  }
 }
 
 /** 探测不出分辨率时的回退值（常见竖屏手机 1080×1920，缩到 1024 长边）。 */

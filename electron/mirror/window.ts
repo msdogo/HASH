@@ -1,5 +1,5 @@
 import { BrowserWindow, nativeImage, screen } from 'electron'
-import type { MirrorSession } from '../../src/shared/mirror'
+import type { MirrorDragFrame, MirrorSession, MirrorSpinMotion } from '../../src/shared/mirror'
 import {
   DEFAULT_MAX_SIZE,
   DEFAULT_WINDOW_MAX_HEIGHT,
@@ -10,13 +10,13 @@ import {
   clampWindowPosition,
   easeOutCubic,
   fitRect,
-  lerpRect,
   needsRaise,
   sameOrientation,
   MIRROR_SIZE_MEMORY_DEBOUNCE_MS,
   orientationOf,
   resetContentSize,
   sameRect,
+  spinPose,
   videoSizeFor,
   windowFitSize,
   type MirrorOrientation,
@@ -34,6 +34,7 @@ import {
   hideEmbedded,
   isEmbeddedOnTop,
   raiseEmbedded,
+  releaseStuckModifiers,
   resizeEmbedded,
   showEmbedded,
   visibleChildHandles,
@@ -131,6 +132,13 @@ interface Entry {
    */
   video: { width: number; height: number } | null
   cleanup: Array<() => void>
+  /**
+   * 侧边栏点旋转时，在 adb 命令之前盖上冻帧并藏起子窗口。
+   * 嵌入还没完成时是空操作。
+   */
+  armRotation: () => Promise<void>
+  /** adb 转屏失败时把遮罩和透明度还回去。 */
+  disarmRotation: () => void
 }
 
 export interface MirrorWindowManager {
@@ -151,6 +159,15 @@ export interface MirrorWindowManager {
    * 幂等 + 安全空操作：窗口不存在 / 已销毁时什么也不做（不抛）。
    */
   resetSize: (serial: string) => void
+  /**
+   * 侧边栏旋转按钮的前置通知。
+   *
+   * 必须在 adb 转屏命令之前调用：先抓当前好帧、等渲染层画完、再藏子窗口。
+   * 否则 scrcpy 会先把画面缩成半截，用户看到的是「缩一下再切窗」。
+   */
+  prepareRotation: (serial: string) => Promise<void>
+  /** 转屏命令失败时撤掉遮罩，把窗口透明度还回 1。 */
+  cancelRotation: (serial: string) => void
 }
 
 export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): MirrorWindowManager {
@@ -338,6 +355,8 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
         defaultSize: null,
         video: null,
         cleanup: [],
+        armRotation: async () => undefined,
+        disarmRotation: () => undefined,
       }
       entries.set(session.serial, entry)
 
@@ -573,9 +592,126 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
             dataUrl: 'data:image/jpeg;base64,' + image.toJPEG(80).toString('base64'),
           })
         }
+        let frameHeld = false
+        let lastGoodFrame = ''
+        let lastStillAt = 0
+        let rotationArmed = false
+        let rotationGen = 0
+        let coverStartedAt = 0
+        let fadeOutJob: Promise<void> = Promise.resolve()
+        /**
+         * 只收「和当前画面矩形对得上」的帧。
+         *
+         * 转屏时 scrcpy 会先把子窗口缩成半截。那一帧若写进 lastGoodFrame，
+         * 遮罩上就是一条小图。对不上就保留上一张好帧。全黑帧同样丢掉。
+         */
+        const captureStill = (): string => {
+          if (liveVideo.width <= 0 || liveVideo.height <= 0) return ''
+          const wanted = fitRect(hostArea(win), liveVideo.width, liveVideo.height)
+          const measured = windowRectOf(childHwnd)
+          if (measured === null) return ''
+          const width = measured.right - measured.left
+          const height = measured.bottom - measured.top
+          if (Math.abs(width - wanted.width) > 48 || Math.abs(height - wanted.height) > 48) return ''
+          const frame = captureWindow(childHwnd)
+          if (frame === null) return ''
+          let luma = 0
+          let samples = 0
+          const step = Math.max(4, Math.floor(frame.bitmap.length / 1024 / 4) * 4)
+          for (let offset = 0; offset + 2 < frame.bitmap.length; offset += step) {
+            luma += (frame.bitmap[offset] ?? 0) + (frame.bitmap[offset + 1] ?? 0) + (frame.bitmap[offset + 2] ?? 0)
+            samples++
+          }
+          if (samples > 0) luma = luma / samples
+          if (luma < 28) return ''
+          const image = nativeImage.createFromBitmap(frame.bitmap, {
+            width: frame.width,
+            height: frame.height,
+            scaleFactor: 1,
+          })
+          if (image.isEmpty()) return ''
+          return 'data:image/jpeg;base64,' + image.toJPEG(80).toString('base64')
+        }
+        const rememberStill = (): void => {
+          if (dragFrozen || frameHeld || animating) return
+          const still = captureStill()
+          if (still !== '') lastGoodFrame = still
+        }
+        const hostFillsWorkArea = (): boolean => {
+          const hostBounds = win.getBounds()
+          const hostWork = screen.getDisplayMatching(hostBounds).workArea
+          return (
+            win.isFullScreen()
+            || win.isMaximized()
+            || (
+              Math.abs(hostBounds.width - hostWork.width) <= 32
+              && Math.abs(hostBounds.height - hostWork.height) <= 32
+            )
+          )
+        }
+        const spinPayload = (
+          fromVideo: { width: number; height: number },
+          toVideo: { width: number; height: number },
+          dataUrl: string,
+        ): MirrorDragFrame => {
+          const from = cssVideoRect(win, fromVideo)
+          const to = cssVideoRect(win, toVideo)
+          const pose = spinPose(from, to)
+          const spin: MirrorSpinMotion = {
+            durationMs: ORIENTATION_SPIN_MS,
+            degrees: pose.degrees,
+            dx: pose.dx,
+            dy: pose.dy,
+            scale: pose.scale,
+            from,
+          }
+          return { dataUrl, motion: 'spin', spin }
+        }
+        /**
+         * 先把冻帧交给渲染层，等两帧真正画完，再 SW_HIDE。
+         *
+         * 只 send 不等绘制就藏，用户会先看到一帧黑底（IPC 和 React 还没画上）。
+         * 已经盖住过就只补一次隐藏，不把动画从头再放一遍。
+         */
+        const paintThenHide = (payload: MirrorDragFrame): Promise<void> => {
+          if (frameHeld) {
+            hideEmbedded(childHwnd)
+            return Promise.resolve()
+          }
+          frameHeld = true
+          coverStartedAt = Date.now()
+          const hideNow = (): void => {
+            if (!win.isDestroyed()) hideEmbedded(childHwnd)
+          }
+          if (payload.dataUrl === '') {
+            hideNow()
+            return Promise.resolve()
+          }
+          win.webContents.send(CH.MIRROR_DRAG_FRAME, payload)
+          return win.webContents.executeJavaScript(
+            'new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))',
+          ).then(hideNow, hideNow)
+        }
+        const coverThenHide = (
+          motion: 'spin' | 'still',
+          spinFrom?: { width: number; height: number },
+          spinTo?: { width: number; height: number },
+        ): Promise<void> => {
+          if (frameHeld) {
+            hideEmbedded(childHwnd)
+            return Promise.resolve()
+          }
+          const fresh = captureStill()
+          if (fresh !== '') lastGoodFrame = fresh
+          if (motion === 'spin' && spinFrom !== undefined && spinTo !== undefined && lastGoodFrame !== '') {
+            return paintThenHide(spinPayload(spinFrom, spinTo, lastGoodFrame))
+          }
+          return paintThenHide({ dataUrl: lastGoodFrame, motion: 'still' })
+        }
         const onEnterSizeMove = (): void => {
           if (win.isDestroyed() || dragFrozen) return
           dragFrozen = true
+          releaseStuckModifiers(childHwnd)
           sendDragFrame()
           hideEmbedded(childHwnd)
         }
@@ -602,6 +738,7 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
           resizeEmbedded(childHwnd, fitRect(hostArea(win), liveVideo.width, liveVideo.height))
           raiseEmbedded(hostHwnd, childHwnd)
           clearHostTopmost(hostHwnd)
+          releaseStuckModifiers(childHwnd)
         }
         win.hookWindowMessage(WM_ENTERSIZEMOVE, onEnterSizeMove)
         win.hookWindowMessage(WM_EXITSIZEMOVE, onExitSizeMove)
@@ -639,10 +776,25 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
          */
         const onHostFocus = (): void => {
           if (win.isDestroyed()) return
+          releaseStuckModifiers(childHwnd)
           focusEmbedded(childHwnd)
+        }
+        /*
+         * 窗口失焦时无条件释放嵌入子窗口的修饰键状态。
+         *
+         * WS_CHILD 永远收不到 WM_ACTIVATE，Alt+Tab / Ctrl+Alt+A 等切焦快捷键
+         * 会让 WM_KEYUP 落到新窗口，导致 SDL3 的 LCTRL/LALT 永久卡死（左键拖动
+         * 变成双指捏合缩放：桌面滑不动、设置页上下滑动反向）。
+         * 失焦瞬间用户手指往往还按在 Alt/Ctrl 上，所以必须 force: true。
+         */
+        const onHostBlur = (): void => {
+          if (win.isDestroyed()) return
+          releaseStuckModifiers(childHwnd, { force: true })
         }
         win.on('focus', onHostFocus)
         entry.cleanup.push(() => { win.off('focus', onHostFocus) })
+        win.on('blur', onHostBlur)
+        entry.cleanup.push(() => { win.off('blur', onHostBlur) })
         /*
          * 记住用户手拉的尺寸。
          *
@@ -659,6 +811,11 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
         let memoryTimer: ReturnType<typeof setTimeout> | null = null
         const onResize = (): void => {
           if (win.isDestroyed()) return
+          /*
+           * 转屏补间的每一帧已经在铺画面。
+           * 这里再铺一次，还会 raiseEmbedded：16ms 提一次层，窗口会肉眼抖几次。
+           */
+          if (animating) return
           // 尺寸变化后按同一宽高比重新居中（拉伸窗口不会拉伸画面）
           resizeEmbedded(childHwnd, fitRect(hostArea(win), liveVideo.width, liveVideo.height))
           if (
@@ -753,15 +910,66 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
          * 用「应有矩形 vs 实测矩形」比对，就完全不依赖事件时序：谁抢过尺寸，
          * 500ms 内都会被纠回来。
          */
+        /*
+         * 子窗口先转、宿主后转。跟随用的是设备分辨率对调后的尺寸，
+         * 不用 scrcpy 那一下半截窗口当目标，否则会先看到一条小图。
+         */
+        let orienting = false
+        /** 子窗口尺寸已经偏离当前画面：藏着，别把半截小画面露出来。 */
+        let rotationHold = false
+        let rotationQuietUntil = 0
+        let followOrientation: (screenSize: ScreenSize) => void = () => {}
         const watchdog = setInterval(() => {
           if (win.isDestroyed()) return
+          /*
+           * 兜底清理卡死修饰键（只放物理键盘上未按着的键，SDL3 幂等零开销）：
+           * 专门兜住「按住 Ctrl 点击本窗口侧边栏/顶栏」这类 BrowserWindow 自身不触发
+           * blur、但焦点从 SDL_app 切走导致漏掉 WM_KEYUP 的情况。
+           */
+          releaseStuckModifiers(childHwnd)
           // 补间期间几何由动画负责，别跟它抢（详见 animating 的声明处）
           if (animating) return
+          if (orienting) return
           /*
            * 拖拽期间画面是藏着的（dragFrozen，见其声明处）：
            * 这时既不该提层，也不该按「应有矩形」去摆一个看不见的窗口。
            */
           if (dragFrozen) return
+          /*
+           * 转屏遮罩已经盖上时，子窗口是藏着的。按旧比例把它拽回去，
+           * 揭开时会先闪一帧旧朝向。
+           */
+          if (frameHeld) return
+          /*
+           * 好帧只留在内存里，最多两秒换一次，不推给渲染层。
+           * 设备自己转屏时来不及在半截窗口上现抓，用的就是这一张。
+           * 不再另开 300ms 的抓帧定时器。
+           */
+          if (Date.now() - lastStillAt > 2000) {
+            lastStillAt = Date.now()
+            rememberStill()
+          }
+          /*
+           * scrcpy 转屏时会先改自己的子窗口。若这里按旧比例把它拽回去，
+           * 接着朝向轮询再把宿主补间过去，用户会看到缩、放、再夹，抖好几下。
+           * 新朝向先记下，下一拍仍然成立才跟随；这一拍绝不按旧比例重摆。
+           */
+          if (liveVideo.width > 0 && liveVideo.height > 0) {
+            const measuredNow = windowRectOf(childHwnd)
+            if (measuredNow !== null) {
+              const childSize = {
+                width: measuredNow.right - measuredNow.left,
+                height: measuredNow.bottom - measuredNow.top,
+              }
+              if (!sameOrientation(childSize, liveVideo)) {
+                // 不按子窗口的半截尺寸重排宿主，那个尺寸就是先变小的那一下。
+                // followOrientation 里会先盖上一帧再藏视频。
+                const screenNow = entry.session.screen
+                followOrientation({ width: screenNow.height, height: screenNow.width })
+                return
+              }
+            }
+          }
           if (needsRaise(visibleChildHandles(hostHwnd), childHwnd)) {
             raiseEmbedded(hostHwnd, childHwnd)
           }
@@ -778,6 +986,7 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
            * liveVideo 还是 0（视频尺寸没量出来）时不动手：那时 fitRect 会退化成
            * 「铺满可用区域」，等于把画面拉伸到变形，比维持现状更糟。
            */
+          if (rotationHold) return
           if (liveVideo.width <= 0 || liveVideo.height <= 0) return
           const measured = windowRectOf(childHwnd)
           if (measured === null) return
@@ -825,7 +1034,10 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
             : null
 
         /*
-         * 转屏跟随：每 1.5 秒问一句设备「你现在是横的还是竖的」。
+         * 转屏跟随：每 800ms 问一句设备「你现在是横的还是竖的」。
+         * 侧边栏按钮不靠这次轮询（按下时已经先盖上遮罩）。
+         * 子窗口尺寸对调由 16ms 的 rotationWatch 发现。这里只兜设备已经转了、
+         * 但子窗口尺寸还没被认成翻转的情况。
          *
          * ===== 为什么只能轮询 =====
          * adb 没有「方向变了」的推送通道；scrcpy 自己会跟着设备转，但它只改
@@ -837,168 +1049,244 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
          * 改成非标准值）不触发任何动作 —— 那些情况下画面方向没变，
          * 重排窗口只会让用户正在看的窗口莫名其妙跳一下。
          *
-         * 1.5 秒是「转屏后察觉不到」与「别把 adb 打满」的折中：一次 dumpsys 实测
-         * 约 140ms，且这一轮还没回来时下一轮直接跳过（probing 闸门），
-         * 所以设备卡住也不会堆积命令。
+         * 800ms：一次 dumpsys 大约 140ms，200ms 一轮会把 adb 打满。
+         * 这一轮还没回来时下一轮直接跳过（probing 闸门），设备卡住也不会堆积命令。
          */
+        followOrientation = (screenSize) => {
+          if (win.isDestroyed() || !entries.has(session.serial)) return
+          if (sameOrientation(screenSize, entry.session.screen)) return
+          if (animating || orienting) return
+          orienting = true
+          animating = true
+          const gen = rotationGen
+          const release = (): void => {
+            orienting = false
+          }
+          const stale = (): boolean => gen !== rotationGen || win.isDestroyed()
+          const finishAnimatingLater = (): void => {
+            setTimeout(() => {
+              if (gen === rotationGen) animating = false
+            }, 80)
+          }
+          try {
+            const previousVideo = { width: liveVideo.width, height: liveVideo.height }
+            flushSizeMemory()
+            entry.session.screen = screenSize
+            markProgrammaticSize()
+            const nextVideo = videoSizeFor(screenSize, DEFAULT_MAX_SIZE)
+            liveVideo.width = nextVideo.width
+            liveVideo.height = nextVideo.height
+            entry.video = { width: nextVideo.width, height: nextVideo.height }
+            const childFills = (): boolean => {
+              if (win.isDestroyed()) return false
+              const next = fitRect(hostArea(win), liveVideo.width, liveVideo.height)
+              const measured = windowRectOf(childHwnd)
+              if (measured === null) return false
+              const width = measured.right - measured.left
+              const height = measured.bottom - measured.top
+              return Math.abs(width - next.width) <= 48 && Math.abs(height - next.height) <= 48
+            }
+            const revealVideo = (): void => {
+              if (stale()) {
+                animating = false
+                release()
+                return
+              }
+              win.setOpacity(1)
+              showEmbedded(childHwnd)
+              win.webContents.send(CH.MIRROR_DRAG_FRAME, { dataUrl: '' })
+              raiseEmbedded(hostHwnd, childHwnd)
+              clearHostTopmost(hostHwnd)
+              rotationHold = false
+              frameHeld = false
+              rotationArmed = false
+              rotationQuietUntil = Date.now() + 500
+              release()
+              finishAnimatingLater()
+            }
+            /*
+             * 新尺寸一对上就揭开，不再额外空等一轮稳定。
+             * holdMs 只留给全屏 CSS：动画没播完就 SW_SHOW，会把旋转盖掉。
+             */
+            const resizeThenReveal = (holdMs: number): void => {
+              const placeChild = (): void => {
+                resizeEmbedded(childHwnd, fitRect(hostArea(win), liveVideo.width, liveVideo.height))
+              }
+              placeChild()
+              const started = Date.now()
+              const waitChild = setInterval(() => {
+                if (stale()) {
+                  clearInterval(waitChild)
+                  animating = false
+                  release()
+                  return
+                }
+                if (!childFills() && Date.now() - started < 800) {
+                  placeChild()
+                  return
+                }
+                if (Date.now() - coverStartedAt < holdMs && Date.now() - started < 800) return
+                clearInterval(waitChild)
+                revealVideo()
+              }, 16)
+              entry.cleanup.push(() => { clearInterval(waitChild) })
+            }
+            if (hostFillsWorkArea()) {
+              /*
+               * 全屏 / 最大化：外框不动。渲染层用 CSS 把冻帧旋到新 fitRect，
+               * 藏着的 scrcpy 同时 MoveWindow。动画落点对齐后再显示。
+               * 按钮已经盖过遮罩时不再重发，避免动画从头跳一次。
+               */
+              const begin = frameHeld
+                ? Promise.resolve()
+                : coverThenHide('spin', previousVideo, nextVideo)
+              void begin.then(() => {
+                if (stale()) {
+                  animating = false
+                  release()
+                  return
+                }
+                resizeThenReveal(ORIENTATION_SPIN_MS)
+              })
+              return
+            }
+            const display = screen.getDisplayMatching(win.getBounds())
+            const scale = display.scaleFactor
+            const frame = measuredFrame(win)
+            const remembered = rememberedContentSize(session.serial, win, screenSize)
+            const autoSize = clampToWorkArea(
+              windowFitSize(
+                nextVideo.width,
+                nextVideo.height,
+                scale,
+                DEFAULT_WINDOW_MAX_HEIGHT,
+                windowRatio(),
+              ),
+              display.workAreaSize,
+              frame,
+            )
+            const fitted = remembered === null
+              ? autoSize
+              : clampToWorkArea(remembered, display.workAreaSize, frame)
+            const current = win.getBounds()
+            const target = { x: current.x, y: current.y, width: fitted.width, height: fitted.height }
+            const placed = clampWindowPosition(target, display.workArea, frame)
+            target.x = placed.x
+            target.y = placed.y
+            entry.defaultSize = { width: autoSize.width, height: autoSize.height }
+            const unchanged =
+              sameRect(
+                { x: 0, y: 0, width: current.width, height: current.height },
+                { x: 0, y: 0, width: target.width, height: target.height },
+              ) &&
+              current.x === target.x &&
+              current.y === target.y
+            const hostMatches = (): boolean => {
+              if (win.isDestroyed()) return false
+              const now = win.getBounds()
+              return Math.abs(now.width - target.width) <= 8 && Math.abs(now.height - target.height) <= 8
+            }
+            /*
+             * 普通窗口优先走覆盖层：真窗口藏起来，假窗口 CSS 过渡到新矩形。
+             * 覆盖层没起来时退回方案 B 的淡出 / 一步改尺寸 / 淡入。
+             */
+            const settleHiddenWindow = async (): Promise<boolean> => {
+              if (!unchanged && !win.isDestroyed()) {
+                win.setBounds({ x: target.x, y: target.y, width: target.width, height: target.height })
+              }
+              const boundsStarted = Date.now()
+              await new Promise<void>((resolve) => {
+                const waitBounds = setInterval(() => {
+                  if (stale()) {
+                    clearInterval(waitBounds)
+                    resolve()
+                    return
+                  }
+                  if (!unchanged && !hostMatches() && Date.now() - boundsStarted < 400) return
+                  clearInterval(waitBounds)
+                  resolve()
+                }, 16)
+                entry.cleanup.push(() => { clearInterval(waitBounds) })
+              })
+              if (stale()) return false
+              resizeEmbedded(childHwnd, fitRect(hostArea(win), liveVideo.width, liveVideo.height))
+              const childStarted = Date.now()
+              await new Promise<void>((resolve) => {
+                const waitChild = setInterval(() => {
+                  if (stale()) {
+                    clearInterval(waitChild)
+                    resolve()
+                    return
+                  }
+                  if (!childFills() && Date.now() - childStarted < 800) {
+                    resizeEmbedded(childHwnd, fitRect(hostArea(win), liveVideo.width, liveVideo.height))
+                    return
+                  }
+                  clearInterval(waitChild)
+                  resolve()
+                }, 16)
+                entry.cleanup.push(() => { clearInterval(waitChild) })
+              })
+              return !stale()
+            }
+            /*
+             * 普通窗口：setOpacity 走 DWM，不触发 Chromium 重排。
+             * 约 70ms 淡出 → 不可见时一步 setBounds + MoveWindow → 约 120ms 淡入。
+             * 淡入期间子窗口保持隐藏，避开透明度和 D3D 子窗口抢合成。
+             */
+            void (async () => {
+              if (!frameHeld) {
+                await coverThenHide('still')
+                if (stale()) {
+                  animating = false
+                  release()
+                  return
+                }
+                await fadeWindowOpacity(win, 1, 0, ORIENTATION_FADE_OUT_MS, () => !stale())
+              } else {
+                await fadeOutJob
+              }
+              if (stale()) {
+                animating = false
+                release()
+                return
+              }
+              const fitted = await settleHiddenWindow()
+              if (!fitted) {
+                animating = false
+                release()
+                return
+              }
+              await new Promise((resolve) => setTimeout(resolve, 48))
+              if (stale()) {
+                animating = false
+                release()
+                return
+              }
+              const fresh = captureStill()
+              if (fresh !== '' && !win.isDestroyed()) {
+                lastGoodFrame = fresh
+                win.webContents.send(CH.MIRROR_DRAG_FRAME, { dataUrl: fresh, motion: 'still' })
+              }
+              await fadeWindowOpacity(win, 0, 1, ORIENTATION_FADE_IN_MS, () => !stale())
+              revealVideo()
+            })()
+          } catch {
+            animating = false
+            release()
+          }
+        }
         let probing = false
         const orientationTimer = setInterval(() => {
-          if (win.isDestroyed() || probing) return
+          if (win.isDestroyed() || probing || dragFrozen) return
           probing = true
           void (async () => {
             try {
               const screenSize = await deps.screenOf(session.serial)
-              if (win.isDestroyed() || !entries.has(session.serial)) return
-              if (sameOrientation(screenSize, entry.session.screen)) return
-
-              /*
-               * 转屏了。四样东西必须一起更新，少更新任何一个都会在下一步暴露出来：
-               *   - entry.session.screen：resetSize 的回退算式要用（否则重置回旧朝向）；
-               *   - liveVideo：onResize 摆画面要用（否则按旧比例留黑边）；
-               *   - 窗口尺寸：不跟着变就是「横窗口里放竖画面」；
-               *   - entry.defaultSize：重置要回到**转屏后**的形状。
-               */
-              /*
-               * 先按**旧朝向**把此刻的尺寸抢救进记忆，再切朝向。
-               *
-               * 顺序不能反：orientationFor 读的是画面朝向，切完就是新朝向了。
-               * 不抢救的话，转屏前那 400ms 内刚松手的一次拖动会被下面
-               * markProgrammaticSize 的时间窗挡掉，用户转回来发现高度不对。
-               */
-              flushSizeMemory()
-              entry.session.screen = screenSize
-              // 转屏引起的尺寸变化不是用户手拉：别让它在 400ms 后覆盖掉记忆
-              markProgrammaticSize()
-              const nextVideo = videoSizeFor(screenSize, DEFAULT_MAX_SIZE)
-              // 先改宽高比：setContentSize 会同步触发 onResize，那一刻必须已是新比例
-              liveVideo.width = nextVideo.width
-              liveVideo.height = nextVideo.height
-              // 重置要按转屏**之后**的比例算，所以这里必须同步
-              entry.video = { width: nextVideo.width, height: nextVideo.height }
-              /*
-               * 最大化/全屏时 setContentSize 是空操作，但子窗口的矩形仍要重算 ——
-               * 所以只把「改窗口尺寸」这一步跳过，画面依旧跟着新比例居中。
-               */
-              if (win.isFullScreen() || win.isMaximized()) {
-                resizeEmbedded(childHwnd, fitRect(hostArea(win), liveVideo.width, liveVideo.height))
-                raiseEmbedded(hostHwnd, childHwnd)
-                clearHostTopmost(hostHwnd)
-              } else {
-                const display = screen.getDisplayMatching(win.getBounds())
-                const scale = display.scaleFactor
-                /*
-                 * 必须再钳一次屏幕可用区域：videoSizeFor 会把长边顶到 1920，
-                 * 横屏时据此算出的窗口比屏幕还宽（实测 1956 > 1920，右侧被推出屏幕外）。
-                 * 见 shared/mirror.ts 的 clampToWorkArea。
-                 *
-                 * 这里不再直接调 fitContentIntoWorkArea（它一步 setContentSize 到位、
-                 * 也就是瞬跳），而是先算出**目标矩形**，再补间过去；精确修正留到
-                 * settle 里做（动画终点那一刻才量得准）。
-                 */
-                const frame = measuredFrame(win)
-                /*
-                 * 转到的新朝向如果有记忆，就直接用记忆 —— 用户上一次在这个朝向下
-                 * 手拉的尺寸就是他想要的形状，转过来又变回自动尺寸等于没记住。
-                 */
-                const remembered = rememberedContentSize(session.serial, win, screenSize)
-                const autoSize = clampToWorkArea(
-                  windowFitSize(
-                    nextVideo.width,
-                    nextVideo.height,
-                    scale,
-                    DEFAULT_WINDOW_MAX_HEIGHT,
-                    windowRatio(),
-                  ),
-                  display.workAreaSize,
-                  frame,
-                )
-                const fitted =
-                  remembered === null
-                    ? autoSize
-                    : clampToWorkArea(remembered, display.workAreaSize, frame)
-                const current = win.getBounds()
-                /*
-                 * 尺寸夹完之后位置也要夹：只改尺寸不动左上角，竖屏窗口在屏幕右侧时
-                 * 转成 1920 宽，右边界会跑到 2674（屏幕只有 1920），
-                 * 用户看到画面一半在屏幕外、右上角关闭按钮点不到。
-                 */
-                const target = { x: current.x, y: current.y, width: fitted.width, height: fitted.height }
-                /*
-                 * 传 frame：位置钳制必须知道那圈不可见边框，否则会把内容区
-                 * 放行到「屏幕宽 - 内容宽」，真实外框随即超出屏幕（真机 1937 > 1920）。
-                 */
-                const placed = clampWindowPosition(target, display.workArea, frame)
-                target.x = placed.x
-                target.y = placed.y
-                // 转过来的这一趟也存自动尺寸：有记忆时 fitted 是记忆值，不能拿去当重置目标
-                entry.defaultSize = { width: autoSize.width, height: autoSize.height }
-                /*
-                 * 收尾：补间到终点后走一趟原来的精确路径。
-                 *
-                 * 补间用的是「按实测边框夹过的目标」，落到真机上可能还差几个像素
-                 * （边框宽度与内容区尺寸弱相关），所以终点再精确夹一次并把画面铺满。
-                 */
-                const settle = (): void => {
-                  if (win.isDestroyed()) return
-                  // 补间刚结束（animating 已复位），这里仍属程序性改尺寸
-                  markProgrammaticSize()
-                  const exact = fitContentIntoWorkArea(
-                    win,
-                    remembered ??
-                      windowFitSize(
-                        nextVideo.width,
-                        nextVideo.height,
-                        scale,
-                        DEFAULT_WINDOW_MAX_HEIGHT,
-                        windowRatio(),
-                      ),
-                  )
-                  const after = win.getBounds()
-                  const pushBack = clampWindowPosition(
-                    after,
-                    screen.getDisplayMatching(after).workArea,
-                    measuredFrame(win),
-                  )
-                  if (pushBack.x !== after.x || pushBack.y !== after.y) {
-                    win.setPosition(pushBack.x, pushBack.y)
-                  }
-                  entry.defaultSize =
-                    remembered === null
-                      ? { width: exact.width, height: exact.height }
-                      : autoSize
-                  resizeEmbedded(childHwnd, fitRect(hostArea(win), liveVideo.width, liveVideo.height))
-                  raiseEmbedded(hostHwnd, childHwnd)
-                  clearHostTopmost(hostHwnd)
-                }
-                const unchanged =
-                  sameRect(
-                    { x: 0, y: 0, width: current.width, height: current.height },
-                    { x: 0, y: 0, width: target.width, height: target.height },
-                  ) &&
-                  current.x === target.x &&
-                  current.y === target.y
-                if (unchanged) {
-                  settle()
-                } else {
-                  animating = true
-                  animateWindowRect(
-                    win,
-                    current,
-                    target,
-                    // 每帧把画面重新铺进新的内容区：否则窗口在长大、画面不动，四周露黑
-                    () => {
-                      if (win.isDestroyed()) return
-                      resizeEmbedded(childHwnd, fitRect(hostArea(win), liveVideo.width, liveVideo.height))
-                    },
-                    () => {
-                      animating = false
-                      settle()
-                    },
-                  )
-                }
-              }
+              if (win.isDestroyed() || !entries.has(session.serial) || dragFrozen) return
+              followOrientation(screenSize)
             } catch {
-              // 探测/重排失败不该影响投屏：下一轮再来，画面维持现状
+              // 探测失败不该影响投屏：下一轮再来
             } finally {
               probing = false
             }
@@ -1006,6 +1294,114 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
         }, ORIENTATION_WATCHDOG_MS)
         orientationTimer.unref?.()
         entry.cleanup.push(() => { clearInterval(orientationTimer) })
+
+        /*
+         * 16ms 看子窗口尺寸。转屏时 scrcpy 会先把画面缩成半截，
+         * 这时宿主还是旧尺寸，用户看到的就是「先变小，再变成正常」。
+         * 朝向一对调就藏起来，并按设备分辨率对调后的尺寸重排宿主。
+         * 同一朝向只是尺寸漂了，立刻铺回去，不要藏出等待文案。
+         */
+        const rotationWatch = setInterval(() => {
+          if (win.isDestroyed() || animating || orienting || dragFrozen) return
+          if (liveVideo.width <= 0 || liveVideo.height <= 0) return
+          const measuredNow = windowRectOf(childHwnd)
+          if (measuredNow === null) return
+          const childSize = {
+            width: measuredNow.right - measuredNow.left,
+            height: measuredNow.bottom - measuredNow.top,
+          }
+          if (childSize.width < 200 || childSize.height < 200) return
+          // 和「此刻应该铺在宿主里的矩形」比，不和视频缓冲像素比。
+          const wanted = fitRect(hostArea(win), liveVideo.width, liveVideo.height)
+          const off = Math.abs(childSize.width - wanted.width) > 48
+            || Math.abs(childSize.height - wanted.height) > 48
+          const quiet = Date.now() < rotationQuietUntil
+          /*
+           * 按钮已经先藏起画面。这里只负责在子窗口朝向对调后启动跟随，
+           * 不能把子窗口提前显示出来。
+           */
+          if (rotationArmed) {
+            if (!off || sameOrientation(childSize, liveVideo)) return
+            const screenNow = entry.session.screen
+            if (screenNow.width < 200 || screenNow.height < 200) return
+            followOrientation({ width: screenNow.height, height: screenNow.width })
+            return
+          }
+          if (!off) {
+            if (rotationHold) {
+              showEmbedded(childHwnd)
+              win.webContents.send(CH.MIRROR_DRAG_FRAME, { dataUrl: '' })
+            }
+            rotationHold = false
+            return
+          }
+          // 同一朝向只是尺寸漂了：直接铺回去，不要藏。藏起来会露出等待文案，就是闪一下。
+          if (quiet || sameOrientation(childSize, liveVideo)) {
+            resizeEmbedded(childHwnd, wanted)
+            return
+          }
+          const screenNow = entry.session.screen
+          if (screenNow.width < 200 || screenNow.height < 200) return
+          rotationHold = true
+          followOrientation({ width: screenNow.height, height: screenNow.width })
+        }, 16)
+        rotationWatch.unref?.()
+        entry.cleanup.push(() => { clearInterval(rotationWatch) })
+        entry.armRotation = async (): Promise<void> => {
+          if (win.isDestroyed() || dragFrozen || frameHeld || orienting || animating) return
+          const gen = ++rotationGen
+          const still = captureStill()
+          if (still !== '') lastGoodFrame = still
+          rotationArmed = true
+          if (hostFillsWorkArea() && liveVideo.width > 0 && liveVideo.height > 0) {
+            const next = videoSizeFor(
+              { width: entry.session.screen.height, height: entry.session.screen.width },
+              DEFAULT_MAX_SIZE,
+            )
+            await paintThenHide(spinPayload(
+              { width: liveVideo.width, height: liveVideo.height },
+              next,
+              lastGoodFrame,
+            ))
+            return
+          }
+          let settleFade = (): void => undefined
+          fadeOutJob = new Promise<void>((resolve) => {
+            settleFade = resolve
+          })
+          await paintThenHide({ dataUrl: lastGoodFrame, motion: 'still' })
+          if (gen !== rotationGen || win.isDestroyed()) {
+            settleFade()
+            return
+          }
+          /*
+           * 淡出和 adb 重叠。prepareRotation 在藏住画面后就返回，
+           * 跟随逻辑会等这次淡出结束再改窗口尺寸。
+           */
+          void fadeWindowOpacity(
+            win,
+            1,
+            0,
+            ORIENTATION_FADE_OUT_MS,
+            () => gen === rotationGen && !win.isDestroyed(),
+          ).then(settleFade, settleFade)
+        }
+        entry.disarmRotation = (): void => {
+          rotationGen += 1
+          rotationArmed = false
+          frameHeld = false
+          orienting = false
+          animating = false
+          fadeOutJob = Promise.resolve()
+          if (win.isDestroyed()) return
+          win.setOpacity(1)
+          showEmbedded(childHwnd)
+          win.webContents.send(CH.MIRROR_DRAG_FRAME, { dataUrl: '' })
+          raiseEmbedded(hostHwnd, childHwnd)
+        }
+        entry.cleanup.push(() => {
+          if (!win.isDestroyed()) win.setOpacity(1)
+        })
 
         /*
          * 到这一步画面已经在窗口里、位置和尺寸都已定型 —— 第一次显示就是最终样子。
@@ -1025,6 +1421,18 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
 
     count(): number {
       return entries.size
+    },
+
+    async prepareRotation(serial: string): Promise<void> {
+      const entry = entries.get(serial)
+      if (entry === undefined || entry.win.isDestroyed()) return
+      await entry.armRotation()
+    },
+
+    cancelRotation(serial: string): void {
+      const entry = entries.get(serial)
+      if (entry === undefined || entry.win.isDestroyed()) return
+      entry.disarmRotation()
     },
 
     resetSize(serial: string): void {
@@ -1208,17 +1616,23 @@ const WM_EXITSIZEMOVE = 0x0232
  * 代价是 dumpsys 频率从每 1.5 秒一次变每 0.7 秒一次（每次实测约 140ms）——
  * 只在投屏窗口存在时跑，可接受。
  */
-const ORIENTATION_WATCHDOG_MS = 700
+const ORIENTATION_WATCHDOG_MS = 800
 
 /**
- * 转屏补间的时长（毫秒）。
+ * 全屏 CSS 旋转时长（毫秒）。
  *
- * 180ms：短于人能察觉「这是两步」的阈值（约 200ms），又长到能看清是连续长大的。
- * 再短就退化成瞬跳，再长会跟手机自己的转屏动画（约 300ms）错位、显得拖沓。
+ * 外框不动，动画在渲染层的 GPU 合成上完成。220ms 能看清旋转，又短于
+ * 一次 dumpsys 的往返，落点对齐后原生子窗口再接手。
  */
-const ORIENTATION_ANIMATION_MS = 180
+const ORIENTATION_SPIN_MS = 220
 
-/** 补间的帧间隔（毫秒）。16 ≈ 60fps，与显示器刷新对齐。 */
+/** 普通窗口淡出。短到看不出「窗口没了」，只感到轻隐。 */
+const ORIENTATION_FADE_OUT_MS = 70
+
+/** 普通窗口淡入。比重现略长，新朝向浮出来。 */
+const ORIENTATION_FADE_IN_MS = 120
+
+/** 透明度补间的帧间隔（毫秒）。16 ≈ 60fps。setOpacity 不触发页面重排。 */
 const ORIENTATION_ANIMATION_FRAME_MS = 16
 
 /**
@@ -1313,46 +1727,41 @@ function measuredFrame(win: BrowserWindow): { width: number; height: number } {
 }
 
 /**
- * 把窗口从 from 补间到 to（位置与尺寸一起动）。
+ * 用 DWM 的窗口透明度做淡入淡出。
  *
- * ===== 为什么补间而不是一步到位 =====
- * 竖屏 443x908 → 横屏 1920x884 一步 setContentSize，屏幕上是「啪」地跳一下：
- * 中间没有任何帧，看起来像换了个窗口。escrcpy 那种「自然」的观感本质上就是补间 ——
- * 180ms、60fps、ease-out，人眼读到的是同一个窗口在长大。
- *
- * 用 setBounds 而不是 setContentSize：只有前者能同时改位置，否则窗口会在最后一帧
- * 「平移」到正确位置，比不补间更突兀。
- *
- * @param onStep 每一帧应用完尺寸之后调用（调用方用来把画面重新铺满）
- * @param onDone 补间结束（已落到精确的 to）后调用
+ * setOpacity 不改布局、不触发 Chromium 重排，逐帧调用仍是合成器上的 60fps。
+ * 逐帧 setBounds 做不到这一点：Windows 会把中间尺寸吞掉，看起来像连抖。
  */
-function animateWindowRect(
+function fadeWindowOpacity(
   win: BrowserWindow,
-  from: Rect,
-  to: Rect,
-  onStep: () => void,
-  onDone: () => void,
-): void {
-  const startedAt = Date.now()
-  const timer = setInterval(() => {
-    if (win.isDestroyed()) {
-      clearInterval(timer)
+  from: number,
+  to: number,
+  durationMs: number,
+  alive: () => boolean = () => true,
+): Promise<void> {
+  return new Promise((resolve) => {
+    if (win.isDestroyed() || !alive()) {
+      resolve()
       return
     }
-    const elapsed = Date.now() - startedAt
-    if (elapsed >= ORIENTATION_ANIMATION_MS) {
-      clearInterval(timer)
-      win.setBounds({ x: to.x, y: to.y, width: to.width, height: to.height })
-      onStep()
-      onDone()
-      return
-    }
-    const step = lerpRect(from, to, easeOutCubic(elapsed / ORIENTATION_ANIMATION_MS))
-    win.setBounds({ x: step.x, y: step.y, width: step.width, height: step.height })
-    onStep()
-  }, ORIENTATION_ANIMATION_FRAME_MS)
-  // 不让补间定时器拖住应用退出（与 devices/apps 的轮询同一手法）
-  timer.unref?.()
+    const startedAt = Date.now()
+    const timer = setInterval(() => {
+      if (win.isDestroyed() || !alive()) {
+        clearInterval(timer)
+        resolve()
+        return
+      }
+      const elapsed = Date.now() - startedAt
+      const t = durationMs <= 0 ? 1 : Math.min(1, elapsed / durationMs)
+      win.setOpacity(from + (to - from) * easeOutCubic(t))
+      if (t >= 1) {
+        clearInterval(timer)
+        win.setOpacity(to)
+        resolve()
+      }
+    }, ORIENTATION_ANIMATION_FRAME_MS)
+    timer.unref?.()
+  })
 }
 
 /**
@@ -1414,6 +1823,26 @@ async function measureStableVideoRect(hwnd: number): Promise<{ left: number; top
  * 在 125%/150% 缩放的屏幕上直接用 DIP 会让画面比窗口小一圈。
  * 换算与两个减项（顶栏 / 右侧侧边栏）都在 shared 的 availableRect 里，有单测。
  */
+/**
+ * 视频在画面区里的 CSS 矩形（相对画面区左上角，不含顶栏）。
+ *
+ * fitRect 给的是宿主客户区里的物理像素，y 含顶栏。渲染层的 img 挂在顶栏下面的
+ * 画面 div 里，所以要减掉舞台原点再除以缩放。
+ */
+function cssVideoRect(win: BrowserWindow, video: { width: number; height: number }): Rect {
+  const bounds = win.getContentBounds()
+  const scale = screen.getDisplayMatching(bounds).scaleFactor
+  const stage = availableRect({ width: bounds.width, height: bounds.height }, scale)
+  const fitted = fitRect(stage, video.width, video.height)
+  const s = scale > 0 ? scale : 1
+  return {
+    x: (fitted.x - stage.x) / s,
+    y: (fitted.y - stage.y) / s,
+    width: fitted.width / s,
+    height: fitted.height / s,
+  }
+}
+
 function hostArea(win: BrowserWindow): Rect {
   const bounds = win.getContentBounds()
   const scale = screen.getDisplayMatching(bounds).scaleFactor

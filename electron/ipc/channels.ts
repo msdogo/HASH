@@ -186,6 +186,13 @@ export const CH = {
    * 与屏幕大小无关。两者用同一个通道会让「还原」和「重置」互相打架。
    */
   MIRROR_RESET_SIZE: 'mirror:reset-size',
+  /**
+   * invoke：转屏按钮按下后、adb 命令之前。
+   * 投屏窗口先抓帧上遮罩再藏画面，避免先看到半截画面。
+   */
+  MIRROR_PREPARE_ROTATION: 'mirror:prepare-rotation',
+  /** invoke：转屏命令失败时撤掉遮罩，把窗口透明度还回 1。 */
+  MIRROR_CANCEL_ROTATION: 'mirror:cancel-rotation',
   /*
    * 设备按键（投屏侧边栏的六个按钮）。
    *
@@ -294,6 +301,8 @@ export const INVOKE_CHANNELS = [
   CH.MIRROR_STOP,
   CH.MIRROR_LIST,
   CH.MIRROR_RESET_SIZE,
+  CH.MIRROR_PREPARE_ROTATION,
+  CH.MIRROR_CANCEL_ROTATION,
 ] as const
 
 /** 由主进程单向推送的通道（webContents.send，绝不 handle）。 */

@@ -1,5 +1,6 @@
 import { createRequire } from 'node:module'
 import { hasTopmostExStyle } from '../../src/shared/mirror'
+import { WM_KEYUP, modifierKeyUpsToPost } from './stuck-modifiers'
 
 /**
  * scrcpy 窗口的 Win32 嵌入（方案 C：HWND + SetParent）。
@@ -147,6 +148,10 @@ interface Win32 {
   SetFocus: (hwnd: KoffiPtr) => KoffiPtr
   GetFocus: () => KoffiPtr
   GetCurrentThreadId: () => number
+  /** 屏幕上这个点属于哪个窗口。用来确认采到的是投屏画面，不是盖在上面的别的窗口。 */
+  WindowFromPoint: (pt: { x: number; y: number }) => KoffiPtr
+  /** 读屏幕上一个像素（COLORREF）。Direct3D 画面用窗口 DC 读是黑的，必须读屏幕。 */
+  GetPixel: (hdc: KoffiPtr, x: number, y: number) => number
   /* —— 抓帧（见 captureWindow）：user32 的窗口 DC / PrintWindow，gdi32 的 DIB —— */
   GetDC: (hwnd: KoffiPtr) => KoffiPtr
   ReleaseDC: (hwnd: KoffiPtr, hdc: KoffiPtr) => number
@@ -165,6 +170,10 @@ interface Win32 {
     info: Buffer,
     usage: number,
   ) => number
+  /** 读物理按键的实时按下状态（最高位 0x8000 = 此刻正按着）。见 releaseStuckModifiers。 */
+  GetAsyncKeyState: (vKey: number) => number
+  /** 异步向目标窗口队列投递消息（跨进程不阻塞）。见 releaseStuckModifiers。 */
+  PostMessageW: (hwnd: KoffiPtr, msg: number, wParam: number, lParam: number) => boolean
 }
 
 let win32: Win32 | null = null
@@ -184,7 +193,9 @@ function lib(): Win32 {
     load: (name: string) => { func: (definition: string) => (...args: never[]) => unknown }
     proto: (definition: string) => unknown
     address: (ptr: unknown) => bigint | number
+    struct: (name: string, def: Record<string, string>) => unknown
   }
+  const POINT = koffi.struct('POINT', { x: 'int32', y: 'int32' })
   const user32 = koffi.load('user32.dll')
   const kernel32 = koffi.load('kernel32.dll')
   /* 抓帧要 gdi32：CreateCompatibleDC / CreateCompatibleBitmap / GetDIBits 都在里面。 */
@@ -220,6 +231,8 @@ function lib(): Win32 {
     SetFocus: user32.func('void *__stdcall SetFocus(void *hwnd)') as never,
     GetFocus: user32.func('void *__stdcall GetFocus()') as never,
     GetCurrentThreadId: kernel32.func('uint32_t __stdcall GetCurrentThreadId()') as never,
+    WindowFromPoint: user32.func('void *__stdcall WindowFromPoint(POINT pt)') as never,
+    GetPixel: gdi32.func('uint32_t __stdcall GetPixel(void *hdc, int x, int y)') as never,
     /*
      * 抓帧用的签名照抄探针（tmp-capture-png.cjs）里跑通的那一套：
      * GetDC(0) 拿屏幕 DC 只为「创建兼容位图」，像素要从 GetDIBits 取 ——
@@ -238,8 +251,41 @@ function lib(): Win32 {
       gdi32.func(
         'int __stdcall GetDIBits(void *hdc, void *bmp, uint32_t start, uint32_t lines, _Out_ uint8_t *bits, _Out_ uint8_t *info, uint32_t usage)',
       ) as never,
+    GetAsyncKeyState: user32.func('int16_t __stdcall GetAsyncKeyState(int vKey)') as never,
+    PostMessageW:
+      user32.func('bool __stdcall PostMessageW(void *hwnd, uint32_t msg, uintptr wParam, intptr lParam)') as never,
   }
   return win32
+}
+
+/**
+ * 清理嵌入的 scrcpy（SDL3）子窗口里卡死的修饰键状态。
+ *
+ * 详因见 electron/mirror/stuck-modifiers.ts：WS_CHILD 永远收不到 WM_ACTIVATE，
+ * 切焦快捷键漏掉 WM_KEYUP 后 SDL3 的 LCTRL/LALT 会永久粘死，导致左键拖动变成
+ * 双指捏合缩放（桌面滑不动、多出一个对称触点、设置页上下滑动反向）。
+ *
+ * 全程 try/catch、用 PostMessageW 异步投递，绝不阻塞也不抛错。
+ *
+ * @returns 本次投递的 WM_KEYUP 条数。
+ */
+export function releaseStuckModifiers(
+  childHwnd: number,
+  options: { force?: boolean } = {},
+): number {
+  if (childHwnd === 0) return 0
+  try {
+    const l = lib()
+    if (!l.IsWindow(childHwnd)) return 0
+    const messages = modifierKeyUpsToPost((vk) => l.GetAsyncKeyState(vk), options)
+    let posted = 0
+    for (const msg of messages) {
+      if (l.PostMessageW(childHwnd, WM_KEYUP, msg.vk, msg.lParam)) posted += 1
+    }
+    return posted
+  } catch {
+    return 0
+  }
 }
 
 /**
@@ -565,6 +611,72 @@ export function showEmbedded(childHwnd: number): boolean {
     if (!l.IsWindow(childHwnd)) return false
     l.ShowWindow(childHwnd, SW_SHOW)
     return l.IsWindowVisible(childHwnd)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 竖屏窗口里，画面是不是已经缩到上半截、下半截空了。
+ *
+ * 转屏时 scrcpy 会先把横画面画进还没改尺寸的竖窗口，子窗口矩形这时仍是旧的，
+ * 只比尺寸发现不了。下半截三个点接近纯黑、上半截明显更亮，就是这一下。
+ * 采的是屏幕像素：这个子窗口是 Direct3D，读它自己的 DC 永远是黑的。
+ */
+export function portraitContentCollapsed(hwnd: number): boolean {
+  if (hwnd === 0) return false
+  try {
+    const l = lib()
+    if (!l.IsWindow(hwnd) || !l.IsWindowVisible(hwnd)) return false
+    const rect = Buffer.alloc(16)
+    if (!l.GetWindowRect(hwnd, rect)) return false
+    const left = rect.readInt32LE(0)
+    const top = rect.readInt32LE(4)
+    const width = rect.readInt32LE(8) - left
+    const height = rect.readInt32LE(12) - top
+    if (width < 200 || height < 320 || height <= width) return false
+    const dc = l.GetDC(null)
+    if (l.address(dc) === 0) return false
+    try {
+      const lumaAt = (xRatio: number, yRatio: number): number => {
+        const x = left + Math.round(width * xRatio)
+        const y = top + Math.round(height * yRatio)
+        const hitPtr = l.WindowFromPoint({ x, y })
+        // 点到的经常是宿主下面的 D3D/渲染子窗口，不是调用方传入的那一个句柄。
+        // 顺着父链找，找到才算采到了这块投屏。
+        let cursor = hitPtr
+        let owned = false
+        for (let depth = 0; depth < 8; depth += 1) {
+          let id = 0
+          try {
+            id = l.address(cursor)
+          } catch {
+            break
+          }
+          if (id === 0) break
+          if (id === hwnd) {
+            owned = true
+            break
+          }
+          cursor = l.GetParent(cursor)
+        }
+        if (!owned) return -1
+        const color = l.GetPixel(dc, x, y) >>> 0
+        if (color === 0xffffffff) return -1
+        const r = color & 255
+        const g = (color >> 8) & 255
+        const b = (color >> 16) & 255
+        return (r + g + b) / 3
+      }
+      const upper = [0.22, 0.38, 0.52].map((x) => lumaAt(x, 0.32))
+      const lower = [0.22, 0.38, 0.52].map((x) => lumaAt(x, 0.82))
+      if (upper.some((v) => v < 0) || lower.some((v) => v < 0)) return false
+      const upperMax = Math.max(...upper)
+      const lowerMax = Math.max(...lower)
+      return lowerMax < 18 && upperMax > 40 && upperMax - lowerMax > 30
+    } finally {
+      l.ReleaseDC(null, dc)
+    }
   } catch {
     return false
   }

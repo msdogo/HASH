@@ -7,8 +7,10 @@ import {
   easeOutCubic,
   isPortraitScreen,
   lerpRect,
+  rotationDegrees,
   sameOrientation,
   sameRect,
+  spinPose,
   type ScreenSize,
 } from '../src/shared/mirror'
 
@@ -49,6 +51,15 @@ describe('转屏判定的纯函数', () => {
   it('sameOrientation：任一份退化（0/负）时当作没变（宁可不动作）', () => {
     expect(sameOrientation({ width: 0, height: 0 }, landscape)).toBe(true)
     expect(sameOrientation(portrait, { width: 0, height: 0 })).toBe(true)
+  })
+})
+
+describe('isPlausibleRotation：半截 resize 不当成转屏', () => {
+  it('面积接近的横竖对调才算转完', async () => {
+    const { isPlausibleRotation } = await import('../src/shared/mirror')
+    expect(isPlausibleRotation({ width: 1080, height: 2400 }, { width: 2400, height: 1080 })).toBe(true)
+    expect(isPlausibleRotation({ width: 1080, height: 2400 }, { width: 400, height: 500 })).toBe(false)
+    expect(isPlausibleRotation({ width: 1080, height: 2400 }, { width: 1080, height: 2400 })).toBe(false)
   })
 })
 
@@ -181,8 +192,10 @@ describe('窗口管理器的转屏跟随（源码门禁）', () => {
      * 尺寸先按补间走（clampToWorkArea + animateWindowRect），动画终点再由
      * fitContentIntoWorkArea 做两趟量边框的精确修正 —— 两者都必须在场。
      */
-    expect(segment).toContain('fitContentIntoWorkArea(')
     expect(segment).toContain('clampToWorkArea(')
+    expect(segment).toContain('coverThenHide(')
+    // 落点不再二次 setContentSize：那一下就是用户还能看到的抖。
+    expect(segment).not.toContain('fitContentIntoWorkArea(')
     // 新形状要记进 defaultSize，否则「重置窗口大小」会回到旧朝向。
     // 记的是**自动算式**尺寸（autoSize）而不是 fitted：有记忆时 fitted 就是记忆值，
     // 拿它当重置目标会让「重置」把窗口设回记忆尺寸（0.11.18 的缺陷）。
@@ -218,6 +231,47 @@ describe('窗口管理器的转屏跟随（源码门禁）', () => {
     expect(body).toContain('if (liveVideo.width <= 0 || liveVideo.height <= 0) return')
     // windowRectOf 读不到（窗口已销毁/句柄变化）时也必须放弃，不能拿 null 当 0 用
     expect(body).toContain('if (measured === null) return')
+  })
+})
+
+describe('全屏转屏的 CSS 落点（纯函数）', () => {
+  it('竖变横是顺时针 90°，横变竖是逆时针 90°，同朝向不转', () => {
+    expect(rotationDegrees({ width: 450, height: 1000 }, { width: 1920, height: 864 })).toBe(90)
+    expect(rotationDegrees({ width: 1920, height: 864 }, { width: 450, height: 1000 })).toBe(-90)
+    expect(rotationDegrees({ width: 1920, height: 864 }, { width: 1800, height: 800 })).toBe(0)
+  })
+
+  it('旋转加缩放后，画面中心与外接矩形落在新 fitRect 上', () => {
+    /*
+     * 全屏画面区 1920×1000。竖屏 fit 成 450×1000 居中，横屏 fit 成 1920×864 居中。
+     * 绕中心转 90° 再放大，视觉外框必须正好是新矩形，SW_SHOW 才能无缝接上。
+     */
+    const from = { x: 735, y: 0, width: 450, height: 1000 }
+    const to = { x: 0, y: 68, width: 1920, height: 864 }
+    const pose = spinPose(from, to)
+    expect(pose.degrees).toBe(90)
+    expect(pose.dx).toBeCloseTo(0, 5)
+    expect(pose.dy).toBeCloseTo(0, 5)
+    expect(pose.scale).toBeCloseTo(1.92, 5)
+    const visualW = from.height * pose.scale
+    const visualH = from.width * pose.scale
+    const cx = from.x + from.width / 2 + pose.dx
+    const cy = from.y + from.height / 2 + pose.dy
+    expect(cx - visualW / 2).toBeCloseTo(to.x, 5)
+    expect(cy - visualH / 2).toBeCloseTo(to.y, 5)
+    expect(visualW).toBeCloseTo(to.width, 5)
+    expect(visualH).toBeCloseTo(to.height, 5)
+  })
+
+  it('中心不重合时平移补上（窗口模式用不到，但落点公式不能只假设居中）', () => {
+    const pose = spinPose(
+      { x: 0, y: 0, width: 100, height: 200 },
+      { x: 50, y: 10, width: 200, height: 100 },
+    )
+    expect(pose.degrees).toBe(90)
+    expect(pose.dx).toBeCloseTo(100, 5)
+    expect(pose.dy).toBeCloseTo(-40, 5)
+    expect(pose.scale).toBeCloseTo(1, 5)
   })
 })
 
@@ -267,10 +321,12 @@ describe('转屏补间的插值（纯函数）', () => {
 
 describe('转屏补间与提速（源码门禁）', () => {
   const source = readFileSync(join(process.cwd(), 'electron', 'mirror', 'window.ts'), 'utf8')
-  const block = source.slice(source.indexOf('const orientationTimer = setInterval('))
+  const followAt = source.indexOf('followOrientation = (screenSize)')
+  const block = source.slice(followAt, source.indexOf('let probing = false', followAt))
 
-  it('转屏改用补间而不是一步 setContentSize', () => {
-    expect(block).toContain('animateWindowRect(')
+  it('转屏一步到目标尺寸，不再逐帧 setBounds（逐帧在真机上只落三四下，看着像连抖）', () => {
+    expect(block).toContain('win.setBounds({ x: target.x, y: target.y, width: target.width, height: target.height })')
+    expect(block).not.toContain('animateWindowRect(')
     expect(block).toContain('entry.defaultSize = { width: autoSize.width, height: autoSize.height }')
   })
 
@@ -283,18 +339,56 @@ describe('转屏补间与提速（源码门禁）', () => {
     expect(body.indexOf('if (animating) return')).toBeLessThan(body.indexOf('windowRectOf(childHwnd)'))
   })
 
-  it('补间每帧把画面重新铺满内容区', () => {
+  it('画面在落点铺一次，不在动画帧里反复 MoveWindow', () => {
     expect(block).toContain('resizeEmbedded(childHwnd, fitRect(hostArea(win)')
+    expect(block).not.toContain('animateWindowRect(')
   })
 
-  it('轮询周期从 1.5 秒降到 0.7 秒', () => {
-    expect(source).toContain('const ORIENTATION_WATCHDOG_MS = 700')
+  it('dumpsys 轮询 800ms（按钮路径不靠它，200ms 会把 adb 打满）', () => {
+    expect(source).toContain('const ORIENTATION_WATCHDOG_MS = 800')
+    expect(source).not.toContain('const ORIENTATION_WATCHDOG_MS = 200')
     expect(source).not.toContain('const ORIENTATION_WATCHDOG_MS = 1_500')
+    expect(source).toContain('coverThenHide(')
   })
 
-  it('补间时长与帧间隔都有明确常量（180ms / 16ms）', () => {
-    expect(source).toContain('const ORIENTATION_ANIMATION_MS = 180')
+  it('全屏走 CSS 旋转，窗口走 setOpacity，新尺寸就绪就显示', () => {
+    expect(block).toContain('hostFillsWorkArea()')
+    expect(block).toContain("coverThenHide('spin'")
+    expect(block).toContain('resizeThenReveal(ORIENTATION_SPIN_MS)')
+    expect(block).toContain('win.setOpacity(1)')
+    expect(block).toContain('fadeWindowOpacity(')
+    expect(block).not.toContain('placeOverlay(')
+    expect(block).not.toContain('win.hide()')
+    expect(source).not.toContain('transparent: true')
+    expect(block).toContain('win.setBounds({ x: target.x, y: target.y, width: target.width, height: target.height })')
+    expect(block).not.toContain('filledMs')
+    expect(block).not.toContain('animateWindowRect(')
+    expect(source).toContain('const ORIENTATION_SPIN_MS = 220')
+    expect(source).toContain('const ORIENTATION_FADE_OUT_MS = 70')
+    expect(source).toContain('const ORIENTATION_FADE_IN_MS = 120')
+    expect(source).toContain('requestAnimationFrame(() => requestAnimationFrame(')
+    expect(source).not.toContain('goodFrameWatch')
+    expect(source).not.toContain('}, 300)')
+    expect(source).toContain('entry.armRotation')
+    expect(source).toContain('entry.disarmRotation')
+  })
+
+  it('侧边栏旋转先 prepareRotation，失败再 cancelRotation', () => {
+    const view = readFileSync(join(process.cwd(), 'src', 'components', 'MirrorWindow.tsx'), 'utf8')
+    const rotateFn = view.slice(view.indexOf('const rotate ='), view.indexOf('const press ='))
+    expect(rotateFn.indexOf('prepareRotation')).toBeGreaterThan(-1)
+    expect(rotateFn.indexOf('prepareRotation')).toBeLessThan(rotateFn.indexOf('device.rotate'))
+    expect(rotateFn).toContain('cancelRotation')
+    const css = readFileSync(join(process.cwd(), 'src', 'index.css'), 'utf8')
+    expect(css).toContain('@keyframes mirror-spin')
+    expect(view).toContain('mirror-spin')
+    expect(view).toContain('mirror-frame-blur')
+    expect(view).toContain('object-contain')
+  })
+
+  it('补间帧间隔有明确常量（16ms）', () => {
     expect(source).toContain('const ORIENTATION_ANIMATION_FRAME_MS = 16')
+    expect(source).not.toContain('const ORIENTATION_ANIMATION_MS = 180')
   })
 })
 
@@ -328,9 +422,9 @@ describe('投屏窗口大小的档位接到了尺寸上（源码门禁）', () =
      */
     const calls = source.split('windowFitSize(').length - 1
     const withRatio = source.split('windowRatio()').length - 1
-    // 4 个调用点 + 1 处 windowRatio 定义内部不需要传 → 调用点数应等于传参次数
-    expect(calls).toBe(4)
-    expect(withRatio).toBe(4)
+    // 转屏落点不再二次重算，所以是 3 处而不是 4 处
+    expect(calls).toBe(3)
+    expect(withRatio).toBe(3)
   })
 
   it('默认高度上限走常量，不再各处手写 900', () => {
@@ -396,7 +490,7 @@ describe('窗口位置钳制传边框（源码门禁）', () => {
     expect(source).toContain('screen.getDisplayMatching(here).workArea,')
   })
 
-  it('settle 的二次回推同样带实测边框', () => {
-    expect(source).toContain('const pushBack = clampWindowPosition(')
+  it('转屏目标在 setBounds 之前按实测边框夹过位置', () => {
+    expect(source).toContain('const placed = clampWindowPosition(target, display.workArea, frame)')
   })
 })

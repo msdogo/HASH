@@ -154,6 +154,10 @@ export interface HandlerDeps {
    * 确实是当前在投屏的设备，否则一个窗口能重置另一个窗口的尺寸。
    */
   resetMirrorSize: (event: unknown, serial: string) => void
+  /** 转屏按钮的前置通知：先盖冻帧再藏子窗口。 */
+  prepareRotation: (event: unknown, serial: string) => Promise<void> | void
+  /** 转屏失败时撤遮罩。 */
+  cancelRotation: (event: unknown, serial: string) => void
   /** 关掉发起命令的那个窗口；没有窗口时是安全空操作。 */
   closeWindowOf: (event: unknown) => void
   /**
@@ -1126,6 +1130,20 @@ export function registerHandlers(deps: HandlerDeps, ipc: IpcMainLike): void {
     const parsed = preflight<{ serial: string }>(payload, MIRROR_STOP_INPUT)
     if (!parsed.ok) return { ok: false, error: parsed.error }
     deps.resetMirrorSize(event, parsed.data.serial)
+    return { ok: true, data: undefined }
+  })
+
+  handle(CH.MIRROR_PREPARE_ROTATION, async (event, payload): Promise<IpcResult<void>> => {
+    const parsed = preflight<{ serial: string }>(payload, MIRROR_STOP_INPUT)
+    if (!parsed.ok) return { ok: false, error: parsed.error }
+    await deps.prepareRotation(event, parsed.data.serial)
+    return { ok: true, data: undefined }
+  })
+
+  handle(CH.MIRROR_CANCEL_ROTATION, (event, payload): IpcResult<void> => {
+    const parsed = preflight<{ serial: string }>(payload, MIRROR_STOP_INPUT)
+    if (!parsed.ok) return { ok: false, error: parsed.error }
+    deps.cancelRotation(event, parsed.data.serial)
     return { ok: true, data: undefined }
   })
 
