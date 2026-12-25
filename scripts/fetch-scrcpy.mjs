@@ -13,7 +13,7 @@
  * - 任何失败都打印「手动补齐」指引后 exit 1，而不是抛看不懂的堆栈。
  */
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, rmSync, copyFileSync, readdirSync, statSync, createWriteStream, chmodSync } from 'node:fs'
+import { existsSync, mkdirSync, rmSync, copyFileSync, cpSync, readdirSync, statSync, createWriteStream, chmodSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { pipeline } from 'node:stream/promises'
@@ -32,15 +32,22 @@ const EXE_PATH = path.join(DEST, EXE)
  * 否则用户拿到一份能启动但参数不认的二进制，报错信息还指向我们的代码。
  */
 const SCRCPY_VERSION = '5.0.1'
+function resolveTargetArch() {
+  const override = (process.env.SCRCPY_ARCH ?? '').trim()
+  if (override === 'arm64' || override === 'aarch64') return 'aarch64'
+  if (override === 'x64' || override === 'x86_64') return 'x86_64'
+  return process.arch === 'arm64' ? 'aarch64' : 'x86_64'
+}
 function resolveArchiveName() {
   if (process.platform === 'win32') return 'scrcpy-win64-v' + SCRCPY_VERSION + '.zip'
   if (process.platform === 'darwin') {
-    const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64'
-    return 'scrcpy-macos-' + arch + '-v' + SCRCPY_VERSION + '.tar.gz'
+    return 'scrcpy-macos-' + resolveTargetArch() + '-v' + SCRCPY_VERSION + '.tar.gz'
   }
-  const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64'
-  return 'scrcpy-linux-' + arch + '-v' + SCRCPY_VERSION + '.tar.gz'
+  return 'scrcpy-linux-' + resolveTargetArch() + '-v' + SCRCPY_VERSION + '.tar.gz'
 }
+const TARGET_ARCH = resolveTargetArch()
+const HOST_ARCH = process.arch === 'arm64' ? 'aarch64' : 'x86_64'
+const IS_CROSS_ARCH = process.platform !== 'win32' && TARGET_ARCH !== HOST_ARCH
 const ZIP_NAME = resolveArchiveName()
 const ZIP_URL = 'https://github.com/Genymobile/scrcpy/releases/download/v' + SCRCPY_VERSION + '/' + ZIP_NAME
 const LOCAL_ZIP = process.env.SCRCPY_ZIP ?? ''
@@ -147,11 +154,15 @@ async function main() {
     for (const name of listDir(srcRoot)) {
       const from = path.join(srcRoot, name)
       const to = path.join(DEST, name)
-      if (statSync(from).isDirectory()) {
-        // scrcpy 的 release 里没有子目录，出现就是包结构变了 —— 明确失败而不是静默丢文件
-        fail('zip 结构与预期不符（出现了子目录 ' + name + '），请手动放置')
+      if (process.platform === 'win32') {
+        if (statSync(from).isDirectory()) {
+          fail('zip 结构与预期不符（出现了子目录 ' + name + '），请手动放置')
+        }
+        copyFileSync(from, to)
+      } else {
+        // macOS / Linux 归档可能包含 .dylib 符号链接或目录，保留符号链接递归复制
+        cpSync(from, to, { recursive: true, verbatimSymlinks: true, force: true })
       }
-      copyFileSync(from, to)
     }
 
     /*
@@ -172,9 +183,14 @@ async function main() {
       chmodSync(EXE_PATH, 0o755)
     }
 
-    const version = probeScrcpyVersion(EXE_PATH)
-    if (version === null) fail('复制完成但 scrcpy 跑不起来（可能缺 DLL）')
-    console.log('[fetch-scrcpy] 完成：scrcpy ' + version + ' -> ' + DEST)
+    if (IS_CROSS_ARCH) {
+      if (!existsSync(EXE_PATH)) fail('跨架构复制完成但缺少 ' + EXE_PATH)
+      console.log('[fetch-scrcpy] 跨架构打包完成（跳过本机执行探针）：' + TARGET_ARCH + ' -> ' + DEST)
+    } else {
+      const version = probeScrcpyVersion(EXE_PATH)
+      if (version === null) fail('复制完成但 scrcpy 跑不起来（可能缺 DLL/dylib）')
+      console.log('[fetch-scrcpy] 完成：scrcpy ' + version + ' -> ' + DEST)
+    }
   } finally {
     rmSync(tmp, { recursive: true, force: true })
   }

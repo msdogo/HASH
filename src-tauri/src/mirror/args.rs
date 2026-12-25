@@ -1,5 +1,7 @@
 //! 投屏参数拼接、红线参数过滤与窗口几何计算（完整移植自 `src/shared/mirror.ts`）。
 
+#![allow(dead_code)]
+
 use crate::device::ScreenSize;
 use crate::error::{E_DEVICE_OFFLINE, E_MIRROR_START_FAILED, E_SCRCPY_NO_ADB};
 use crate::settings::MirrorWindowScale;
