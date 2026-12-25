@@ -1,6 +1,16 @@
 import { create } from 'zustand'
 import type { SettingsData } from '@shared/settings'
 import type { MirrorMaxFps, MirrorMaxSize, MirrorWindowScale } from '@shared/mirror'
+import { isAppLanguage, setLanguage as setI18nLanguage, type AppLanguage } from '@shared/i18n'
+
+function syncLanguageFromData(data: SettingsData | null): void {
+  if (data !== null && isAppLanguage(data.language)) {
+    setI18nLanguage(data.language)
+    if (typeof document !== 'undefined') {
+      document.documentElement.lang = data.language === 'en' ? 'en' : 'zh-CN'
+    }
+  }
+}
 
 /**
  * 设置状态（R2-2）。
@@ -48,6 +58,7 @@ interface SettingsState {
   setWindowScale: (scale: MirrorWindowScale) => Promise<boolean>
   setMirrorMaxSize: (maxSize: MirrorMaxSize) => Promise<boolean>
   setMirrorMaxFps: (maxFps: MirrorMaxFps) => Promise<boolean>
+  setLanguage: (language: AppLanguage) => Promise<boolean>
 }
 
 /**
@@ -61,6 +72,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   error: null,
   apply: (data) => {
     revision += 1
+    syncLanguageFromData(data)
     set({ data, error: null })
   },
   load: async () => {
@@ -82,6 +94,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       set({ loading: false, error: result.error })
       return
     }
+    syncLanguageFromData(result.data)
     set({ data: result.data, loading: false, error: null })
   },
   setDownloadDir: async (dir) => {
@@ -162,6 +175,17 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       return false
     }
     revision += 1
+    set({ data: result.data, error: null })
+    return true
+  },
+  setLanguage: async (language) => {
+    const result = await window.api.settings.setLanguage({ language })
+    if (!result.ok) {
+      set({ error: result.error })
+      return false
+    }
+    revision += 1
+    syncLanguageFromData(result.data)
     set({ data: result.data, error: null })
     return true
   },

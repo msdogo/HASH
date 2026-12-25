@@ -32,6 +32,7 @@ import type {
   SettingsSetClipboardShortcutsInput,
   SettingsSetDeviceCwdInput,
   SettingsSetDownloadDirInput,
+  SettingsSetLanguageInput,
   SettingsSetMirrorMaxFpsInput,
   SettingsSetMirrorMaxSizeInput,
   SettingsSetScrcpyArgsInput,
@@ -220,6 +221,8 @@ export function buildApi(deps: PreloadDeps): DshApi {
       setMirrorMaxSize: (_payload: SettingsSetMirrorMaxSizeInput): Promise<IpcResult<SettingsData>> =>
         deps.invoke(CH.SETTINGS_GET, null) as Promise<IpcResult<SettingsData>>,
       setMirrorMaxFps: (_payload: SettingsSetMirrorMaxFpsInput): Promise<IpcResult<SettingsData>> =>
+        deps.invoke(CH.SETTINGS_GET, null) as Promise<IpcResult<SettingsData>>,
+      setLanguage: (_payload: SettingsSetLanguageInput): Promise<IpcResult<SettingsData>> =>
         deps.invoke(CH.SETTINGS_GET, null) as Promise<IpcResult<SettingsData>>,
       /* ---- R9：按设备记住上次停留的目录 ---- */
       /** 读该设备上次停留的目录；空串 = 没有记录（不是错误）。 */

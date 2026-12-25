@@ -1,6 +1,7 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, afterEach } from 'vitest'
 import { ERROR_CODES } from '../src/shared/errors'
-import { errorText, t, tf } from '../src/shared/i18n'
+import { errorText, getLanguage, registeredMessageKeys, setLanguage, t, tf } from '../src/shared/i18n'
+import { messagesEn } from '../src/shared/i18n-en'
 
 const HAN = /[\u4e00-\u9fff]/
 
@@ -83,5 +84,35 @@ describe('i18n 基础能力', () => {
 
   it('tf 遇到未注册 key 原样返回，缺参数留占位', () => {
     expect(tf('nope.key', { a: 1 })).toBe('nope.key')
+  })
+})
+
+describe('i18n 中英文多语言切换与全覆盖校验', () => {
+  afterEach(() => {
+    setLanguage('zh')
+  })
+
+  it('所有已注册中文文案 key 均存在对应的英文翻译', () => {
+    const keys = registeredMessageKeys()
+    const missing = keys.filter((k) => !(k in messagesEn))
+    expect(missing).toEqual([])
+  })
+
+  it('切换到 en 后，文案与错误码全部返回英文，切回 zh 恢复中文', () => {
+    setLanguage('en')
+    expect(getLanguage()).toBe('en')
+    expect(t('settings.title')).toBe('Settings')
+    expect(t('mirror.open')).toBe('Mirror')
+    expect(tf('devices.summary', { total: 2, online: 1 })).toBe('2 devices · 1 online')
+    for (const code of ERROR_CODES) {
+      const text = errorText(code)
+      expect(text, code).not.toBe(code)
+      expect(text, code).not.toMatch(HAN)
+      expect(text.length, code).toBeGreaterThan(8)
+    }
+
+    setLanguage('zh')
+    expect(getLanguage()).toBe('zh')
+    expect(t('settings.title')).toBe('设置')
   })
 })

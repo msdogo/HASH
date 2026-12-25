@@ -293,6 +293,11 @@ export const SETTINGS_SET_MIRROR_MAX_FPS_INPUT = z.object({
 })
 export type SettingsSetMirrorMaxFpsInput = z.infer<typeof SETTINGS_SET_MIRROR_MAX_FPS_INPUT>
 
+export const SETTINGS_SET_LANGUAGE_INPUT = z.object({
+  language: z.enum(['zh', 'en']),
+})
+export type SettingsSetLanguageInput = z.infer<typeof SETTINGS_SET_LANGUAGE_INPUT>
+
 /* ===== R9：按设备序列号记住上次停留的目录 ===== */
 
 /**
@@ -649,6 +654,8 @@ export interface DshApi {
     setMirrorMaxSize(payload: SettingsSetMirrorMaxSizeInput): Promise<IpcResult<SettingsData>>
     /** 写投屏帧率上限（30 / 60 / 90 / 120 / 0=不限）。 */
     setMirrorMaxFps(payload: SettingsSetMirrorMaxFpsInput): Promise<IpcResult<SettingsData>>
+    /** 切换应用界面语言（'zh' | 'en'）。 */
+    setLanguage(payload: SettingsSetLanguageInput): Promise<IpcResult<SettingsData>>
     /* ---- R9：按设备记住上次停留的目录 ---- */
     /**
      * 读某台设备上次停留的目录。

@@ -22,6 +22,8 @@ pub const DEFAULT_MIRROR_MAX_SIZE: u32 = 1920;
 pub const DEFAULT_MIRROR_MAX_FPS: u32 = 60;
 pub const ALLOWED_MIRROR_MAX_SIZES: &[u32] = &[1080, 1440, 1920, 0];
 pub const ALLOWED_MIRROR_MAX_FPS: &[u32] = &[30, 60, 90, 120, 0];
+pub const DEFAULT_LANGUAGE: &str = "zh";
+pub const ALLOWED_LANGUAGES: &[&str] = &["zh", "en"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -81,6 +83,7 @@ pub struct SettingsData {
     pub window_scale: MirrorWindowScale,
     pub mirror_max_size: u32,
     pub mirror_max_fps: u32,
+    pub language: String,
 }
 
 #[derive(Debug, Clone)]
@@ -302,6 +305,24 @@ impl SettingsStore {
         Ok(max_fps)
     }
 
+    pub fn get_language(&self) -> String {
+        match self.raw.get("language").and_then(Value::as_str) {
+            Some(lang) if ALLOWED_LANGUAGES.contains(&lang) => lang.to_string(),
+            _ => DEFAULT_LANGUAGE.to_string(),
+        }
+    }
+
+    pub fn set_language(&mut self, language: &str) -> Result<String, &'static str> {
+        let trimmed = language.trim();
+        if !ALLOWED_LANGUAGES.contains(&trimmed) {
+            return Err(crate::error::E_BAD_ARGS);
+        }
+        self.raw
+            .insert("language".into(), Value::String(trimmed.to_string()));
+        self.persist()?;
+        Ok(trimmed.to_string())
+    }
+
     #[allow(dead_code)]
     pub fn get_mirror_size(
         &self,
@@ -384,6 +405,7 @@ impl SettingsStore {
             window_scale: self.get_window_scale(),
             mirror_max_size: self.get_mirror_max_size(),
             mirror_max_fps: self.get_mirror_max_fps(),
+            language: self.get_language(),
         }
     }
 
@@ -503,11 +525,14 @@ mod tests {
         let mut store3 = store2;
         assert_eq!(store3.set_mirror_max_size(0), Ok(0));
         assert_eq!(store3.set_mirror_max_fps(120), Ok(120));
+        assert_eq!(store3.set_language("en"), Ok("en".into()));
         assert!(store3.set_mirror_max_size(999).is_err());
         assert!(store3.set_mirror_max_fps(75).is_err());
+        assert!(store3.set_language("jp").is_err());
         let reloaded = SettingsStore::open(cfg);
         assert_eq!(reloaded.get_mirror_max_size(), 0);
         assert_eq!(reloaded.get_mirror_max_fps(), 120);
+        assert_eq!(reloaded.get_language(), "en");
     }
 
     #[test]
