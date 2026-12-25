@@ -151,6 +151,8 @@ pub fn run() {
             ipc::settings_set_scrcpy_args,
             ipc::settings_set_clipboard_shortcuts,
             ipc::settings_set_window_scale,
+            ipc::settings_set_mirror_max_size,
+            ipc::settings_set_mirror_max_fps,
             ipc::settings_get_device_cwd,
             ipc::settings_set_device_cwd,
             ipc::devices_list,

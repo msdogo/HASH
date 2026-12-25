@@ -15,6 +15,41 @@ use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindo
 pub const MAIN_WINDOW_LABEL: &str = "main";
 pub const SETTINGS_WINDOW_LABEL: &str = "settings";
 pub const EVENT_WINDOW_MAXIMIZED_CHANGED: &str = "window:maximized-changed";
+#[cfg(target_os = "macos")]
+const MAC_WINDOW_CORNER_RADIUS: f64 = 12.0;
+
+/// macOS 无边框窗口原生圆角（`contentView.layer.cornerRadius + masksToBounds` + 透明背景 + 原生阴影）。
+#[cfg(target_os = "macos")]
+pub fn apply_rounded_corners(win: &WebviewWindow, radius: f64) {
+    let Ok(raw_ptr) = win.ns_window() else {
+        return;
+    };
+    let ns_win_ptr = raw_ptr as usize;
+    if ns_win_ptr == 0 {
+        return;
+    }
+    let _ = win.run_on_main_thread(move || unsafe {
+        use objc2::runtime::{AnyObject, Bool};
+        use objc2::{class, msg_send};
+
+        let ns_win = ns_win_ptr as *mut AnyObject;
+        let clear_color: *mut AnyObject = msg_send![class!(NSColor), clearColor];
+        let _: () = msg_send![ns_win, setOpaque: Bool::NO];
+        let _: () = msg_send![ns_win, setBackgroundColor: clear_color];
+        let _: () = msg_send![ns_win, setHasShadow: Bool::YES];
+
+        let content_view: *mut AnyObject = msg_send![ns_win, contentView];
+        if !content_view.is_null() {
+            let _: () = msg_send![content_view, setWantsLayer: Bool::YES];
+            let layer: *mut AnyObject = msg_send![content_view, layer];
+            if !layer.is_null() {
+                let _: () = msg_send![layer, setCornerRadius: radius];
+                let _: () = msg_send![layer, setMasksToBounds: Bool::from(radius > 0.0)];
+            }
+        }
+        let _: () = msg_send![ns_win, invalidateShadow];
+    });
+}
 
 /// 把主窗口从最小化/隐藏状态恢复到前台。
 pub fn restore_main_window(app: &AppHandle) {
@@ -53,15 +88,60 @@ pub fn open_settings_window(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// 监听窗口尺寸变化，向该窗口推送 `window:maximized-changed`。
+/// Windows 11 无边框窗口原生圆角（`DwmSetWindowAttribute` `DWMWCP_ROUND` / `DWMWCP_DONOTROUND`）。
+/// Windows 10 不支持该属性时会安全返回错误码并被忽略，不影响运行。
+#[cfg(target_os = "windows")]
+pub fn apply_rounded_corners(win: &WebviewWindow, rounded: bool) {
+    use windows_sys::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
+    };
+    let Ok(raw_hwnd) = win.hwnd() else {
+        return;
+    };
+    let pref: u32 = if rounded {
+        DWMWCP_ROUND as u32
+    } else {
+        DWMWCP_DONOTROUND as u32
+    };
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            raw_hwnd.0 as windows_sys::Win32::Foundation::HWND,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            (&pref as *const u32).cast(),
+            core::mem::size_of::<u32>() as u32,
+        );
+    }
+}
+
+/// 监听窗口尺寸变化，向该窗口推送 `window:maximized-changed`，并在 macOS / Windows 11 上统一应用原生窗口圆角。
 pub fn attach_maximize_listener(win: &WebviewWindow) {
+    let initially_maximized = win.is_maximized().unwrap_or(false);
+    #[cfg(target_os = "macos")]
+    apply_rounded_corners(
+        win,
+        if initially_maximized {
+            0.0
+        } else {
+            MAC_WINDOW_CORNER_RADIUS
+        },
+    );
+    #[cfg(target_os = "windows")]
+    apply_rounded_corners(win, !initially_maximized);
+
     let win_clone = win.clone();
-    let last_maximized = Arc::new(AtomicBool::new(win.is_maximized().unwrap_or(false)));
+    let last_maximized = Arc::new(AtomicBool::new(initially_maximized));
     win.on_window_event(move |event| {
         if let WindowEvent::Resized(_) = event {
             if let Ok(now) = win_clone.is_maximized() {
                 let prev = last_maximized.swap(now, Ordering::Relaxed);
                 if prev != now {
+                    #[cfg(target_os = "macos")]
+                    apply_rounded_corners(
+                        &win_clone,
+                        if now { 0.0 } else { MAC_WINDOW_CORNER_RADIUS },
+                    );
+                    #[cfg(target_os = "windows")]
+                    apply_rounded_corners(&win_clone, !now);
                     let _ = win_clone.emit(EVENT_WINDOW_MAXIMIZED_CHANGED, now);
                 }
             }

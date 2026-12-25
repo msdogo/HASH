@@ -8,10 +8,14 @@
 
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetFocus, SetFocus};
@@ -605,4 +609,187 @@ pub fn install_aspect_lock(
             drop(Box::from_raw(raw));
         }
     }
+}
+
+static WIN_ANIMATION_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn ease_out_cubic(t: f64) -> f64 {
+    let clamped = t.clamp(0.0, 1.0);
+    let inv = 1.0 - clamped;
+    1.0 - inv * inv * inv
+}
+
+fn lerp(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+/// Windows 60fps `easeOutCubic` 280ms 平滑横竖屏窗口形变（以中心点为锚并钳进屏幕工作区），
+/// 过渡结束后再重排并显示原生嵌入的 scrcpy 子窗口，与 macOS 保持一致手感。
+pub fn spawn_smooth_window_resize(
+    win: tauri::WebviewWindow,
+    target_w_dip: u32,
+    target_h_dip: u32,
+    child_hwnd: isize,
+    next_video: ScreenSize,
+) {
+    let Ok(raw_parent) = win.hwnd() else {
+        return;
+    };
+    let parent_hwnd = raw_parent.0 as isize;
+    let scale = win.scale_factor().unwrap_or(1.0);
+    let gen = WIN_ANIMATION_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+
+    // 过渡期间隐藏原生子窗口，露出 WebView2 中的固定深空灰磨砂玻璃过渡蒙版
+    if child_hwnd != 0 {
+        set_child_visible(child_hwnd, false);
+    }
+
+    let (from, to) = unsafe {
+        let mut wr = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        let mut cr = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if GetWindowRect(parent_hwnd as HWND, &mut wr) == 0
+            || GetClientRect(parent_hwnd as HWND, &mut cr) == 0
+        {
+            return;
+        }
+        let frame_w = ((wr.right - wr.left) - (cr.right - cr.left)).max(0) as f64;
+        let frame_h = ((wr.bottom - wr.top) - (cr.bottom - cr.top)).max(0) as f64;
+        let from_rect = (
+            wr.left as f64,
+            wr.top as f64,
+            (wr.right - wr.left) as f64,
+            (wr.bottom - wr.top) as f64,
+        );
+
+        let mut target_w = (target_w_dip as f64 * scale).round() + frame_w;
+        let mut target_h = (target_h_dip as f64 * scale).round() + frame_h;
+
+        let mon = MonitorFromWindow(parent_hwnd as HWND, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: core::mem::size_of::<MONITORINFO>() as u32,
+            rcMonitor: RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            rcWork: RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            dwFlags: 0,
+        };
+        let work = if !mon.is_null() && GetMonitorInfoW(mon, &mut mi) != 0 {
+            Some((
+                mi.rcWork.left as f64,
+                mi.rcWork.top as f64,
+                (mi.rcWork.right - mi.rcWork.left) as f64,
+                (mi.rcWork.bottom - mi.rcWork.top) as f64,
+            ))
+        } else {
+            None
+        };
+
+        if let Some((_, _, ww, wh)) = work {
+            if ww > 100.0 && wh > 100.0 && (target_w > ww || target_h > wh) {
+                let ratio = (ww / target_w).min(wh / target_h).min(1.0);
+                target_w = (target_w * ratio).round();
+                target_h = (target_h * ratio).round();
+            }
+        }
+
+        let cx = from_rect.0 + from_rect.2 / 2.0;
+        let cy = from_rect.1 + from_rect.3 / 2.0;
+        let mut tx = (cx - target_w / 2.0).round();
+        let mut ty = (cy - target_h / 2.0).round();
+
+        if let Some((wx, wy, ww, wh)) = work {
+            tx = tx.clamp(wx, (wx + ww - target_w).max(wx));
+            ty = ty.clamp(wy, (wy + wh - target_h).max(wy));
+        }
+
+        (from_rect, (tx, ty, target_w.round(), target_h.round()))
+    };
+
+    tauri::async_runtime::spawn(async move {
+        let duration_ms = 280.0_f64;
+        let start = tokio::time::Instant::now();
+        let mut interval = tokio::time::interval(Duration::from_millis(16));
+        loop {
+            interval.tick().await;
+            if WIN_ANIMATION_GEN.load(Ordering::SeqCst) != gen {
+                break;
+            }
+            let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+            let raw_t = (elapsed / duration_ms).min(1.0);
+            let k = ease_out_cubic(raw_t);
+            let sx = lerp(from.0, to.0, k).round() as i32;
+            let sy = lerp(from.1, to.1, k).round() as i32;
+            let sw = lerp(from.2, to.2, k).round() as i32;
+            let sh = lerp(from.3, to.3, k).round() as i32;
+            let is_done = raw_t >= 1.0;
+
+            let win_step = win.clone();
+            let _ = win_step.run_on_main_thread(move || {
+                if WIN_ANIMATION_GEN.load(Ordering::SeqCst) != gen {
+                    return;
+                }
+                unsafe {
+                    let _ = SetWindowPos(
+                        parent_hwnd as HWND,
+                        core::ptr::null_mut(),
+                        sx,
+                        sy,
+                        sw,
+                        sh,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                if is_done && child_hwnd != 0 {
+                    let mut cr = RECT {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    };
+                    let (cw, ch) = unsafe {
+                        if GetClientRect(parent_hwnd as HWND, &mut cr) != 0 {
+                            (
+                                (cr.right - cr.left).max(0) as u32,
+                                (cr.bottom - cr.top).max(0) as u32,
+                            )
+                        } else {
+                            (
+                                (target_w_dip as f64 * scale).round() as u32,
+                                (target_h_dip as f64 * scale).round() as u32,
+                            )
+                        }
+                    };
+                    let avail = available_rect(cw, ch, scale);
+                    let rect = fit_rect(avail, next_video.width, next_video.height);
+                    position_child(parent_hwnd, child_hwnd, rect);
+                    set_child_visible(child_hwnd, true);
+                    if is_host_foreground(parent_hwnd) {
+                        focus_embedded(child_hwnd);
+                    }
+                }
+            });
+
+            if is_done {
+                break;
+            }
+        }
+    });
 }

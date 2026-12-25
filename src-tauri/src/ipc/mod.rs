@@ -153,6 +153,18 @@ struct SetWindowScaleInput {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct SetMirrorMaxSizeInput {
+    max_size: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetMirrorMaxFpsInput {
+    max_fps: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct GetDeviceCwdInput {
     serial: String,
 }
@@ -330,6 +342,60 @@ pub fn settings_set_window_scale(
             return IpcResult::err(E_UNKNOWN);
         };
         if let Err(code) = store.set_window_scale(input.scale) {
+            return IpcResult::err(code);
+        }
+    }
+    match state.settings_snapshot() {
+        Ok(snapshot) => {
+            state.emit_settings(&app, &snapshot);
+            IpcResult::ok(snapshot)
+        }
+        Err(code) => IpcResult::err(code),
+    }
+}
+
+#[tauri::command]
+pub fn settings_set_mirror_max_size(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    payload: Option<Value>,
+) -> IpcResult<SettingsData> {
+    let input: SetMirrorMaxSizeInput = match parse_payload(payload) {
+        Ok(v) => v,
+        Err(code) => return IpcResult::err(code),
+    };
+    {
+        let Ok(mut store) = state.settings.lock() else {
+            return IpcResult::err(E_UNKNOWN);
+        };
+        if let Err(code) = store.set_mirror_max_size(input.max_size) {
+            return IpcResult::err(code);
+        }
+    }
+    match state.settings_snapshot() {
+        Ok(snapshot) => {
+            state.emit_settings(&app, &snapshot);
+            IpcResult::ok(snapshot)
+        }
+        Err(code) => IpcResult::err(code),
+    }
+}
+
+#[tauri::command]
+pub fn settings_set_mirror_max_fps(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    payload: Option<Value>,
+) -> IpcResult<SettingsData> {
+    let input: SetMirrorMaxFpsInput = match parse_payload(payload) {
+        Ok(v) => v,
+        Err(code) => return IpcResult::err(code),
+    };
+    {
+        let Ok(mut store) = state.settings.lock() else {
+            return IpcResult::err(E_UNKNOWN);
+        };
+        if let Err(code) = store.set_mirror_max_fps(input.max_fps) {
             return IpcResult::err(code);
         }
     }
