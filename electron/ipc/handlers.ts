@@ -7,6 +7,7 @@ import {
   CAPTURE_RECORD_STOP_INPUT,
   CAPTURE_SCREENSHOT_INPUT,
   DEVICE_KEYEVENT_INPUT,
+  DEVICE_POWER_INPUT,
   DEVICE_ROTATE_INPUT,
   MIRROR_START_INPUT,
   MIRROR_STOP_INPUT,
@@ -41,7 +42,7 @@ import {
 import type { BatchRunData } from '../../src/shared/batch'
 import type { CaptureResult, RecordStarted } from '../../src/shared/capture'
 import type { AppDetail, AppEntry, InstallProgress } from '../../src/shared/apps'
-import type { DeviceKey } from '../../src/shared/device-key'
+import type { DeviceKey, DevicePowerAction } from '../../src/shared/device-key'
 import type { MirrorEvent, MirrorSession, MirrorWindowScale, ScreenSize } from '../../src/shared/mirror'
 import type { KeyController } from '../device/keys'
 import type { RotationController } from '../device/rotate'
@@ -190,6 +191,13 @@ export interface HandlerDeps {
    * 这正是「持久化必须用真读写证明」能在 node 里跑起来的原因。
    */
   settings: SettingsController
+  /**
+   * 把最新设置快照广播给所有渲染窗口（跨窗口同步）。
+   *
+   * 注入而不是在这里 import BrowserWindow：IPC 层要能在纯 node 测试里跑，
+   * 与 emitInstallProgress / emitMirror 同一手法。
+   */
+  emitSettings: (data: SettingsData) => void
   /**
    * 让用户挑一个目录作为默认下载路径。
    *
@@ -375,7 +383,7 @@ export interface CaptureController {
 export interface AppsController {
   listApps(serial: string): Promise<AppEntry[]>
   appDetail(serial: string, packageName: string): Promise<AppDetail>
-  pullApk(serial: string, packageName: string, dstDir: string): Promise<{ packageName: string; files: string[] }>
+  pullApk(serial: string, packageName: string, dstDir: string): Promise<{ packageName: string; files: string[]; taskIds: string[] }>
   /**
    * 安装 APK。
    *
@@ -667,6 +675,13 @@ export function registerHandlers(deps: HandlerDeps, ipc: IpcMainLike): void {
     windowScale: deps.settings.getWindowScale(),
   })
 
+  /** 写操作成功后取一次快照：同步广播给所有窗口，并原样回给发起方。 */
+  const commitSettings = (): IpcResult<SettingsData> => {
+    const snapshot = settingsSnapshot()
+    deps.emitSettings(snapshot)
+    return { ok: true, data: snapshot }
+  }
+
   handle(CH.SETTINGS_GET, (_event, payload): IpcResult<SettingsData> => {
     const parsed = preflight<unknown>(payload, SETTINGS_GET_INPUT)
     if (!parsed.ok) return fail(parsed.error)
@@ -693,7 +708,7 @@ export function registerHandlers(deps: HandlerDeps, ipc: IpcMainLike): void {
     if (!parsed.ok) return fail(parsed.error)
     try {
       deps.settings.setDownloadDir(parsed.data.downloadDir)
-      return { ok: true, data: settingsSnapshot() }
+      return commitSettings()
     } catch (err) {
       return fail(toErrorCode(err))
     }
@@ -712,7 +727,7 @@ export function registerHandlers(deps: HandlerDeps, ipc: IpcMainLike): void {
     if (!parsed.ok) return fail(parsed.error)
     try {
       deps.settings.setScrcpyArgs(parsed.data.scrcpyArgs)
-      return { ok: true, data: settingsSnapshot() }
+      return commitSettings()
     } catch (err) {
       return fail(toErrorCode(err))
     }
@@ -730,7 +745,7 @@ export function registerHandlers(deps: HandlerDeps, ipc: IpcMainLike): void {
     if (!parsed.ok) return fail(parsed.error)
     try {
       deps.settings.setClipboardCtrlShortcuts(parsed.data.enabled)
-      return { ok: true, data: settingsSnapshot() }
+      return commitSettings()
     } catch (err) {
       return fail(toErrorCode(err))
     }
@@ -757,7 +772,7 @@ export function registerHandlers(deps: HandlerDeps, ipc: IpcMainLike): void {
     if (!parsed.ok) return fail(parsed.error)
     try {
       deps.settings.setWindowScale(parsed.data.scale)
-      return { ok: true, data: settingsSnapshot() }
+      return commitSettings()
     } catch (err) {
       return fail(toErrorCode(err))
     }
@@ -779,7 +794,7 @@ export function registerHandlers(deps: HandlerDeps, ipc: IpcMainLike): void {
     if (!parsed.ok) return fail(parsed.error)
     try {
       deps.settings.resetDownloadDir()
-      return { ok: true, data: settingsSnapshot() }
+      return commitSettings()
     } catch (err) {
       return fail(toErrorCode(err))
     }
@@ -1176,7 +1191,7 @@ export function registerHandlers(deps: HandlerDeps, ipc: IpcMainLike): void {
     }
   })
 
-  handle(CH.APPS_PULL_APK, async (_event, payload): Promise<IpcResult<{ packageName: string; files: string[] }>> => {
+  handle(CH.APPS_PULL_APK, async (_event, payload): Promise<IpcResult<{ packageName: string; files: string[]; taskIds: string[] }>> => {
     const parsed = appsPreflight<{ serial: string; packageName: string; dstDir: string }>(payload, APPS_PULL_APK_INPUT)
     if (!parsed.ok) return fail(parsed.error)
     try {
@@ -1254,6 +1269,21 @@ export function registerHandlers(deps: HandlerDeps, ipc: IpcMainLike): void {
     if (!parsed.ok) return fail(parsed.error)
     try {
       await deps.keys.press(parsed.data.serial, parsed.data.key)
+      return { ok: true, data: undefined }
+    } catch (err) {
+      return fail(toErrorCode(err))
+    }
+  })
+
+  /*
+   * 关机 / 重启：zod 把 action 收成 shutdown | reboot。
+   * 非法值在 preflight 就是 E_BAD_ARGS，到不了 service，也拼不出 adb 参数。
+   */
+  handle(CH.DEVICE_POWER, async (_event, payload): Promise<IpcResult<void>> => {
+    const parsed = capturePreflight<{ serial: string; action: DevicePowerAction }>(payload, DEVICE_POWER_INPUT)
+    if (!parsed.ok) return fail(parsed.error)
+    try {
+      await deps.keys.powerAction(parsed.data.serial, parsed.data.action)
       return { ok: true, data: undefined }
     } catch (err) {
       return fail(toErrorCode(err))

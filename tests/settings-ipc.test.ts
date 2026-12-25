@@ -1,7 +1,7 @@
 import { stubMirrorDeps } from './helpers/mirror-stubs'
 import { describe, it, expect } from 'vitest'
 import { fakeWindow } from './fake-window'
-import { CH } from '../electron/ipc/channels'
+import { CH, EVENT_CHANNELS } from '../electron/ipc/channels'
 import { registerHandlers, type HandlerDeps, type IpcMainLike } from '../electron/ipc/handlers'
 import { DeviceManager } from '../electron/devices/manager'
 import { E_ADB_NOT_FOUND, E_BAD_ARGS, E_NOT_FOUND } from '../src/shared/errors'
@@ -27,6 +27,7 @@ interface Harness {
   invoke: (ch: string, payload?: unknown) => Promise<unknown>
   settings: ReturnType<typeof fakeSettings>
   picked: string[]
+  emitted: SettingsData[]
   channels: string[]
 }
 
@@ -39,6 +40,7 @@ function harness(over: Partial<HandlerDeps> = {}, options: {
   mgr.applySnapshot([{ serial: 'S1', status: 'device', transport: 'usb' }])
   const settings = options.settings ?? fakeSettings()
   const picked: string[] = []
+  const emitted: SettingsData[] = []
   const deps: HandlerDeps = {
     devices: mgr,
     adbPath: () => 'C:/adb.exe',
@@ -57,6 +59,7 @@ function harness(over: Partial<HandlerDeps> = {}, options: {
     local: fakeLocalController('C:/Users/me'),
     pickRoot: async () => '',
     settings,
+    emitSettings: (data) => { emitted.push(data) },
     pickDownloadDir: async () => {
       if (options.pickThrows === true) throw new Error(E_NOT_FOUND)
       picked.push(options.pickResult ?? 'D:/picked/downloads')
@@ -94,6 +97,7 @@ function harness(over: Partial<HandlerDeps> = {}, options: {
     channels,
     settings,
     picked,
+    emitted,
     invoke: async (ch, payload) => handlers.get(ch)?.({}, payload),
   }
 }
@@ -538,5 +542,49 @@ describe('R2-2 settings:reset-download-dir 走控制器的 reset', () => {
     const result = await h.invoke(CH.SETTINGS_RESET_DOWNLOAD_DIR, null) as { ok: false; error: string }
     expect(result.ok).toBe(false)
     expect(result.error).toBe(E_NOT_FOUND)
+    expect(h.emitted).toEqual([])
+  })
+})
+
+describe('跨窗口设置同步：写设置成功后广播 settings:changed', () => {
+  it('SETTINGS_CHANGED 是事件通道，不注册成 handle', () => {
+    expect(CH.SETTINGS_CHANGED).toBe('settings:changed')
+    expect(EVENT_CHANNELS).toContain(CH.SETTINGS_CHANGED)
+    const h = harness()
+    expect(h.channels).not.toContain(CH.SETTINGS_CHANGED)
+  })
+
+  it('setDownloadDir / resetDownloadDir 成功后把最新快照推给所有窗口', async () => {
+    const h = harness({}, { settings: fakeSettings({ downloadDir: 'C:/Old', defaultDownloadDir: 'C:/Default' }) })
+    const setRes = await h.invoke(CH.SETTINGS_SET_DOWNLOAD_DIR, { downloadDir: 'D:/NewDownloads' }) as { ok: true; data: SettingsData }
+    expect(setRes.ok).toBe(true)
+    expect(h.emitted).toHaveLength(1)
+    expect(h.emitted[0]?.downloadDir).toBe('D:/NewDownloads')
+
+    const resetRes = await h.invoke(CH.SETTINGS_RESET_DOWNLOAD_DIR, null) as { ok: true; data: SettingsData }
+    expect(resetRes.ok).toBe(true)
+    expect(h.emitted).toHaveLength(2)
+    expect(h.emitted[1]?.downloadDir).toBe('C:/Default')
+  })
+
+  it('其它可写设置项（scrcpyArgs / clipboard / windowScale）修改成功后同样广播', async () => {
+    const h = harness()
+    await h.invoke(CH.SETTINGS_SET_SCRCPY_ARGS, { scrcpyArgs: '--stay-awake' })
+    await h.invoke(CH.SETTINGS_SET_CLIPBOARD_SHORTCUTS, { enabled: false })
+    await h.invoke(CH.SETTINGS_SET_WINDOW_SCALE, { scale: 'large' })
+
+    expect(h.emitted).toHaveLength(3)
+    expect(h.emitted[0]?.scrcpyArgs).toBe('--stay-awake')
+    expect(h.emitted[1]?.clipboardCtrlShortcuts).toBe(false)
+    expect(h.emitted[2]?.windowScale).toBe('large')
+  })
+
+  it('校验失败 / 控制器抛错 / 只读 get / setDeviceCwd 均不广播', async () => {
+    const h = harness({}, { settings: fakeSettings({ setError: E_NOT_FOUND }) })
+    await h.invoke(CH.SETTINGS_GET, null)
+    await h.invoke(CH.SETTINGS_SET_DEVICE_CWD, { serial: 'S1', cwd: '/sdcard/DCIM' })
+    await h.invoke(CH.SETTINGS_SET_DOWNLOAD_DIR, { downloadDir: '' })
+    await h.invoke(CH.SETTINGS_SET_DOWNLOAD_DIR, { downloadDir: 'D:/missing' })
+    expect(h.emitted).toEqual([])
   })
 })

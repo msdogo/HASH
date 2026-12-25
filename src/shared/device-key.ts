@@ -53,3 +53,54 @@ export function isDeviceKey(value: unknown): value is DeviceKey {
  * 音量与电源用得少，放最下。渲染层只遍历这个数组，不在组件里手写六遍。
  */
 export const SIDEBAR_KEYS: readonly DeviceKey[] = ['back', 'home', 'recents', 'volumeDown', 'volumeUp', 'power']
+
+/**
+ * 关机 / 重启。
+ *
+ * 这两项**不是按键**。电源键（KEYCODE 26）只是短按电源键：亮屏或熄屏。
+ * 真要关机或重启，必须走 adb 的固定命令。它们单独成枚举，是为了不把
+ * 「一条 shell」混进按键通道 —— 渲染层仍然只能传下面两个字面量，
+ * 参数表由 powerArgvOf 查表，没有拼接。
+ */
+export const DEVICE_POWER_ACTIONS = ['shutdown', 'reboot'] as const
+
+export type DevicePowerAction = (typeof DEVICE_POWER_ACTIONS)[number]
+
+/**
+ * 动作 → adb 参数（不含 adb 本身）。
+ *
+ * reboot 用宿主侧的 `adb reboot`，不进 shell。
+ * shutdown 用 `adb shell reboot -p`：`-p` 是 poweroff，Android 上稳定可用。
+ * 用 `satisfies` 是为了漏一个动作就编译失败，而不是运行时发出空命令。
+ */
+const POWER_ARGV = {
+  reboot: ['reboot'],
+  shutdown: ['shell', 'reboot', '-p'],
+} satisfies Record<DevicePowerAction, readonly string[]>
+
+/**
+ * 枚举内 → 参数表的副本；枚举外返回空数组。
+ *
+ * 返回副本而不是表里的原数组：调用方如果 push 了别的参数，不能污染这张表。
+ * 空数组由服务层当成非法动作拒绝，且一条命令都不发。
+ */
+export function powerArgvOf(action: DevicePowerAction): string[] {
+  const argv = (POWER_ARGV as Record<string, readonly string[] | undefined>)[action]
+  return argv === undefined ? [] : [...argv]
+}
+
+/** 运行时兜底：zod 之外再挡一次，服务层不信任「类型上已经是枚举」。 */
+export function isDevicePowerAction(value: unknown): value is DevicePowerAction {
+  return typeof value === 'string' && (DEVICE_POWER_ACTIONS as readonly string[]).includes(value)
+}
+
+/**
+ * 关机/重启命令发出后，设备往往会立刻断开，adb 以非 0 退出。
+ *
+ * 这时 stderr 只说明「链路断了」，不说明命令被拒绝。把它当成失败，
+ * 用户会在手机已经在重启时看到一条「设备离线」。
+ * 只认这几种断链文案；权限拒绝、命令不存在等一律不算。
+ */
+export function powerLinkDropped(output: string): boolean {
+  return /error:\s*closed|device offline|no devices\/emulators|device '[^']*' not found/i.test(output)
+}

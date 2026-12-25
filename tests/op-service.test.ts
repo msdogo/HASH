@@ -286,7 +286,7 @@ describe('删除确认事实（裁决 1）', () => {
 })
 
 describe('复制 / 移动到目标目录（裁决 3 / 6）', () => {
-  it('复制到目标目录：逐项结果，同名已存在的那项失败', async () => {
+  it('复制到目标目录：同名已存在时自动加序号，不覆盖原文件', async () => {
     const dev = fakeDevice({
       '/sdcard': 'dir',
       '/sdcard/A': 'dir',
@@ -298,10 +298,10 @@ describe('复制 / 移动到目标目录（裁决 3 / 6）', () => {
     const result = await service(dev.client).copy('S', ['/sdcard/A/x.txt', '/sdcard/A/y.txt'], '/sdcard/B')
     expect(result.results).toEqual([
       { name: 'x.txt', ok: true },
-      { name: 'y.txt', ok: false, code: 'E_ALREADY_EXISTS' },
+      { name: 'y.txt', ok: true },
     ])
-    // B/y.txt 原有内容没有被覆盖（只断言仍然存在；内容级验证在真机做）
     expect(dev.tree()).toContain('/sdcard/B/y.txt')
+    expect(dev.tree()).toContain('/sdcard/B/y (1).txt')
   })
 
   it('移动成功：源消失、目标出现', async () => {

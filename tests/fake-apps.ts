@@ -28,7 +28,7 @@ export function fakeApps(): AppsController & {
     appDetail: async (serial, pkg) => { record('appDetail', [serial, pkg]); return detail(pkg) },
     pullApk: async (serial, pkg, dstDir) => {
       record('pullApk', [serial, pkg, dstDir])
-      return { packageName: pkg, files: ['C:/dl/' + pkg + '.apk'] }
+      return { packageName: pkg, files: ['C:/dl/' + pkg + '.apk'], taskIds: ['task-1'] }
     },
     /*
      * 安装是唯一会推进度的动作：IPC 层要证明「service 的 onProgress 被接到了

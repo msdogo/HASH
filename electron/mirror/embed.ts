@@ -119,8 +119,24 @@ export interface CapturedFrame {
 /** koffi 的指针表示（不能当数字用，必须过 koffi.address）。 */
 type KoffiPtr = unknown
 
+interface GuiThreadInfo {
+  cbSize: number
+  flags: number
+  hwndActive: KoffiPtr
+  hwndFocus: KoffiPtr
+  hwndCapture: KoffiPtr
+  hwndMenuOwner: KoffiPtr
+  hwndMoveSize: KoffiPtr
+  hwndCaret: KoffiPtr
+  rcCaretLeft: number
+  rcCaretTop: number
+  rcCaretRight: number
+  rcCaretBottom: number
+}
+
 interface Win32 {
   address: (ptr: KoffiPtr) => number
+  guiThreadInfoSize: number
   EnumWindows: (callback: (hwnd: KoffiPtr) => boolean, lParam: number) => boolean
   GetWindowTextW: (hwnd: KoffiPtr, buffer: Buffer, maxCount: number) => number
   SetParent: (child: KoffiPtr, parent: KoffiPtr) => KoffiPtr
@@ -144,6 +160,7 @@ interface Win32 {
   ) => boolean
   /* —— 键盘焦点交接用的（见 focusEmbedded） —— */
   GetWindowThreadProcessId: (hwnd: KoffiPtr, out: Buffer) => number
+  GetGUIThreadInfo: (idThread: number, info: Partial<GuiThreadInfo>) => boolean
   AttachThreadInput: (attach: number, to: number, attachFlag: boolean) => boolean
   SetFocus: (hwnd: KoffiPtr) => KoffiPtr
   GetFocus: () => KoffiPtr
@@ -194,8 +211,23 @@ function lib(): Win32 {
     proto: (definition: string) => unknown
     address: (ptr: unknown) => bigint | number
     struct: (name: string, def: Record<string, string>) => unknown
+    sizeof: (type: unknown) => number
   }
   const POINT = koffi.struct('POINT', { x: 'int32', y: 'int32' })
+  const GUITHREADINFO = koffi.struct('GUITHREADINFO', {
+    cbSize: 'uint32',
+    flags: 'uint32',
+    hwndActive: 'void *',
+    hwndFocus: 'void *',
+    hwndCapture: 'void *',
+    hwndMenuOwner: 'void *',
+    hwndMoveSize: 'void *',
+    hwndCaret: 'void *',
+    rcCaretLeft: 'int32',
+    rcCaretTop: 'int32',
+    rcCaretRight: 'int32',
+    rcCaretBottom: 'int32',
+  })
   const user32 = koffi.load('user32.dll')
   const kernel32 = koffi.load('kernel32.dll')
   /* 抓帧要 gdi32：CreateCompatibleDC / CreateCompatibleBitmap / GetDIBits 都在里面。 */
@@ -212,6 +244,7 @@ function lib(): Win32 {
      * 统一成 number 之后，本文件里所有比较（GetParent === 宿主）才有意义。
      */
     address: (ptr) => Number(koffi.address(ptr)),
+    guiThreadInfoSize: koffi.sizeof(GUITHREADINFO),
     EnumWindows: user32.func('bool __stdcall EnumWindows(enumProc *cb, intptr lParam)') as never,
     GetWindowTextW: user32.func('int __stdcall GetWindowTextW(void *hwnd, _Out_ uint16_t *buf, int max)') as never,
     SetParent: user32.func('void *__stdcall SetParent(void *child, void *parent)') as never,
@@ -227,6 +260,7 @@ function lib(): Win32 {
     SetWindowPos:
       user32.func('bool __stdcall SetWindowPos(void *hwnd, void *after, int x, int y, int cx, int cy, uint32_t flags)') as never,
     GetWindowThreadProcessId: user32.func('uint32_t __stdcall GetWindowThreadProcessId(void *hwnd, _Out_ uint32_t *pid)') as never,
+    GetGUIThreadInfo: user32.func('bool __stdcall GetGUIThreadInfo(uint32_t idThread, _Inout_ GUITHREADINFO *pgui)') as never,
     AttachThreadInput: user32.func('bool __stdcall AttachThreadInput(uint32_t idAttach, uint32_t idAttachTo, bool fAttach)') as never,
     SetFocus: user32.func('void *__stdcall SetFocus(void *hwnd)') as never,
     GetFocus: user32.func('void *__stdcall GetFocus()') as never,
@@ -285,6 +319,40 @@ export function releaseStuckModifiers(
     return posted
   } catch {
     return 0
+  }
+}
+
+/**
+ * 嵌入的 scrcpy 子窗口当前是否真的持有 Win32 键盘焦点（纯只读事实）。
+ *
+ * 用 GetGUIThreadInfo 而不是 AttachThreadInput + GetFocus：纯只读、不碰输入队列、
+ * 零副作用，适合放在 500ms 看门狗与 WM_PARENTNOTIFY 热路径里。
+ */
+export function isEmbeddedFocused(childHwnd: number): boolean {
+  if (childHwnd === 0) return false
+  try {
+    const l = lib()
+    if (!l.IsWindow(childHwnd)) return false
+    const pid = Buffer.alloc(4)
+    const tid = l.GetWindowThreadProcessId(childHwnd, pid)
+    if (tid === 0) return false
+    const info: Partial<GuiThreadInfo> = { cbSize: l.guiThreadInfoSize }
+    if (!l.GetGUIThreadInfo(tid, info)) return false
+    if (info.hwndFocus === null || info.hwndFocus === undefined) return false
+    return l.address(info.hwndFocus) === childHwnd
+  } catch {
+    return false
+  }
+}
+
+/** 嵌入的 scrcpy 子窗口当前是否可见。 */
+export function isEmbeddedVisible(childHwnd: number): boolean {
+  if (childHwnd === 0) return false
+  try {
+    const l = lib()
+    return l.IsWindow(childHwnd) && l.IsWindowVisible(childHwnd)
+  } catch {
+    return false
   }
 }
 

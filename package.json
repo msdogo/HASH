@@ -1,6 +1,6 @@
 {
   "name": "adb-file-manager",
-  "version": "0.14.30",
+  "version": "1.0.0",
   "private": true,
   "main": "dist-electron/main.js",
   "type": "module",
@@ -8,6 +8,11 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "test": "vitest run",
+    "tauri": "tauri",
+    "tauri:dev": "tauri dev",
+    "tauri:build": "tauri build",
+    "vite:tauri": "node scripts/run-vite-tauri.mjs dev",
+    "vite:tauri:build": "node scripts/run-vite-tauri.mjs build",
     "fetch-platform-tools": "node scripts/fetch-platform-tools.mjs",
     "assert-platform-tools": "node scripts/assert-platform-tools.mjs",
     "fetch-scrcpy": "node scripts/fetch-scrcpy.mjs",
@@ -17,6 +22,7 @@
     "dist": "npm run fetch-platform-tools && npm run assert-platform-tools && npm run fetch-scrcpy && npm run assert-scrcpy && npm run assert-version && npm run build && electron-builder"
   },
   "devDependencies": {
+    "@tauri-apps/cli": "^2.13.1",
     "@types/node": "^26.6.6",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
@@ -33,6 +39,7 @@
   },
   "dependencies": {
     "@tanstack/react-virtual": "^3.14.26",
+    "@tauri-apps/api": "^2.13.0",
     "electron-store": "^12.0.0",
     "koffi": "^2.16.4",
     "lucide-react": "^1.74.0",

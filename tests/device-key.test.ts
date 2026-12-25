@@ -1,5 +1,14 @@
 import { describe, it, expect } from 'vitest'
-import { DEVICE_KEYS, SIDEBAR_KEYS, isDeviceKey, keyCodeOf } from '../src/shared/device-key'
+import {
+  DEVICE_KEYS,
+  DEVICE_POWER_ACTIONS,
+  SIDEBAR_KEYS,
+  isDeviceKey,
+  isDevicePowerAction,
+  keyCodeOf,
+  powerArgvOf,
+  powerLinkDropped,
+} from '../src/shared/device-key'
 
 describe('device-key 映射', () => {
   it('三个导航键的 KEYCODE 正确', () => {
@@ -49,6 +58,43 @@ describe('isDeviceKey', () => {
     expect(isDeviceKey(null)).toBe(false)
     expect(isDeviceKey(4)).toBe(false)
     expect(isDeviceKey({ key: 'back' })).toBe(false)
+  })
+})
+
+describe('关机 / 重启', () => {
+  it('reboot 走宿主侧 adb reboot，shutdown 走 reboot -p', () => {
+    expect(powerArgvOf('reboot')).toEqual(['reboot'])
+    expect(powerArgvOf('shutdown')).toEqual(['shell', 'reboot', '-p'])
+  })
+
+  it('返回的是副本，改返回值不会污染下一次', () => {
+    const argv = powerArgvOf('reboot')
+    argv.push('injected')
+    expect(powerArgvOf('reboot')).toEqual(['reboot'])
+  })
+
+  it('两个动作都有非空参数', () => {
+    for (const action of DEVICE_POWER_ACTIONS) {
+      expect(powerArgvOf(action).length).toBeGreaterThan(0)
+    }
+  })
+
+  it('认枚举，拒绝命令片段', () => {
+    expect(isDevicePowerAction('shutdown')).toBe(true)
+    expect(isDevicePowerAction('reboot')).toBe(true)
+    expect(isDevicePowerAction('reboot -p')).toBe(false)
+    expect(isDevicePowerAction('shell reboot -p; rm -rf /')).toBe(false)
+    expect(isDevicePowerAction(undefined)).toBe(false)
+  })
+
+  it('只有断链文案算设备已经离开', () => {
+    expect(powerLinkDropped('error: closed')).toBe(true)
+    expect(powerLinkDropped('error: device offline')).toBe(true)
+    expect(powerLinkDropped('adb: no devices/emulators found')).toBe(true)
+    expect(powerLinkDropped("error: device 'ABC' not found")).toBe(true)
+    expect(powerLinkDropped('')).toBe(false)
+    expect(powerLinkDropped('reboot: Permission denied')).toBe(false)
+    expect(powerLinkDropped('error: device unauthorized')).toBe(false)
   })
 })
 

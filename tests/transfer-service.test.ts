@@ -350,6 +350,49 @@ describe('download：totalBytes 未知时走不确定态（裁决 5）', () => {
   })
 })
 
+describe('可信 APK 拉取入队（pm path 输出）', () => {
+  it('接受 /data/app 下的 APK 并进入传输队列，总量异步补齐', async () => {
+    const dir = path.join(workDir, 'apk-out')
+    mkdirSync(dir, { recursive: true })
+    const remote = '/data/app/~~x==/com.tjh.uav.normal-y==/base.apk'
+    const svc = service({ files: { [remote]: 4096 } })
+    const task = await svc.enqueueApkPull({
+      serial: 'S1',
+      src: remote,
+      dst: path.join(dir, 'base.apk'),
+    })
+    expect(task.direction).toBe('pull')
+    expect(task.src).toBe(remote)
+    expect(task.dst).toBe(path.join(dir, 'base.apk'))
+    expect(task.totalBytes).toBeNull()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(svc.manager.get(task.id)?.totalBytes).toBe(4096)
+  })
+
+  it('只放行 /data/app/ 下的源，其它受保护路径仍被拒绝', async () => {
+    const dir = path.join(workDir, 'apk-out-2')
+    mkdirSync(dir, { recursive: true })
+    const svc = service()
+    for (const src of ['/data/local/tmp/secret.txt', '/system/build.prop', '/data/app/../local/tmp/x.apk']) {
+      await expect(svc.enqueueApkPull({
+        serial: 'S1', src, dst: path.join(dir, 'x.apk'),
+      })).rejects.toThrow()
+    }
+  })
+
+  it('普通渲染层 enqueue 仍然拒绝 /data/app 下的 APK', async () => {
+    const dir = path.join(workDir, 'apk-out-3')
+    mkdirSync(dir, { recursive: true })
+    const svc = service()
+    await expect(svc.enqueue({
+      serial: 'S1',
+      direction: 'pull',
+      src: '/data/app/x/base.apk',
+      dstDir: dir,
+    })).rejects.toThrow(E_PROTECTED_PATH)
+  })
+})
+
 describe('listLocalFiles', () => {
   it('只列普通文件，跳过子目录；不存在目录返回空数组', () => {
     const dir = tmpDir()

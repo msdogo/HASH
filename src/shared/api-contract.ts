@@ -7,7 +7,7 @@ import type { DragOutFailure, DragOutProgress } from './drag'
 import type { SettingsData } from './settings'
 import type { CaptureResult, RecordStarted } from './capture'
 import type { AppDetail, AppEntry, InstallProgress } from './apps'
-import { DEVICE_KEYS } from './device-key'
+import { DEVICE_KEYS, DEVICE_POWER_ACTIONS } from './device-key'
 import type { MirrorDragFrame, MirrorEvent, MirrorSession, ScreenSize } from './mirror'
 
 /**
@@ -486,6 +486,19 @@ export const DEVICE_KEYEVENT_INPUT = z.object({
 export type DeviceKeyeventInput = z.infer<typeof DEVICE_KEYEVENT_INPUT>
 
 /**
+ * device:power 入参。
+ *
+ * action 只有 shutdown / reboot。参数表在主进程，渲染层不能传 `reboot -p`
+ * 或其他命令片段 —— 和按键通道是同一条安全线，只是命令不是 keyevent。
+ */
+export const DEVICE_POWER_INPUT = z.object({
+  serial: z.string().min(1),
+  action: z.enum(DEVICE_POWER_ACTIONS),
+})
+
+export type DevicePowerInput = z.infer<typeof DEVICE_POWER_INPUT>
+
+/**
  * device:rotate 入参。
  *
  * 只有一个 serial：**转成哪个方向不归渲染层决定**。主进程先探设备当前朝向，
@@ -637,6 +650,13 @@ export interface DshApi {
      * 目录记忆是便利功能，它的写盘延迟不该进入用户的浏览路径。
      */
     setDeviceCwd(payload: SettingsSetDeviceCwdInput): Promise<IpcResult<void>>
+    /**
+     * 订阅设置变更推送（跨窗口同步）；返回退订函数。
+     *
+     * 设置窗口是独立 BrowserWindow，写设置后主进程把最新快照广播给所有存活窗口，
+     * 主窗口的文件页据此立刻拿到新下载路径，不再停在旧目录。
+     */
+    onChanged(callback: (data: SettingsData) => void): Unsubscribe
   }
   transfer: {
     /** 加入传输队列（上传或下载）。 */
@@ -731,8 +751,8 @@ export interface DshApi {
     list(payload: AppsListInput): Promise<IpcResult<AppEntry[]>>
     /** 单个应用详情（逐包 dumpsys；只在展开时调）。 */
     detail(payload: AppsDetailInput): Promise<IpcResult<AppDetail>>
-    /** 把 APK 拉到本地（split APK 全部拉）。 */
-    pullApk(payload: AppsPullApkInput): Promise<IpcResult<{ packageName: string; files: string[] }>>
+    /** 把 APK 拉入传输队列（split APK 全部入队，进度见底栏）。 */
+    pullApk(payload: AppsPullApkInput): Promise<IpcResult<{ packageName: string; files: string[]; taskIds: string[] }>>
     /** 安装本地 APK（adb install -r）。 */
     install(payload: AppsInstallInput): Promise<IpcResult<void>>
     /** 强制停止。 */
@@ -763,6 +783,13 @@ export interface DshApi {
      * 不是数字也不是命令 —— 这是把「按键」与「任意 shell」彻底分开的那条线。
      */
     pressKey(payload: DeviceKeyeventInput): Promise<IpcResult<void>>
+    /**
+     * 关机或重启。
+     *
+     * action 只有 shutdown / reboot。渲染层先向用户确认，再把枚举送上来；
+     * 主进程查表执行，不接受命令字符串。
+     */
+    power(payload: DevicePowerInput): Promise<IpcResult<void>>
     /**
      * 把设备切到另一个朝向（横⇄竖）。
      *

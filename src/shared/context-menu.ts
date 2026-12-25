@@ -18,10 +18,15 @@
  */
 
 /** 菜单动作标识（与 FilesPage 里复用的既有 handler 一一对应）。 */
-export type MenuActionId = 'rename' | 'delete' | 'download'
+export type MenuActionId = 'copy' | 'cut' | 'rename' | 'download' | 'delete'
 
-/** 菜单文案的 i18n key —— 复用工具条已有的三个 key，不新造重复文案。 */
-export type MenuLabelKey = 'op.toolbar.rename' | 'op.toolbar.delete' | 'op.toolbar.download'
+/** 菜单文案的 i18n key —— 复用工具条已有的 key，不新造重复文案。 */
+export type MenuLabelKey =
+  | 'op.toolbar.copy'
+  | 'op.toolbar.cut'
+  | 'op.toolbar.rename'
+  | 'op.toolbar.download'
+  | 'op.toolbar.delete'
 
 export interface MenuItem {
   id: MenuActionId
@@ -30,22 +35,24 @@ export interface MenuItem {
    * 是否置灰。
    *
    * 用户裁决落点是**出现 / 不出现**（多选时重命名整项不出现），不是变灰，所以这里恒为 false。
-   * 保留该字段是为了让调用方对三项一视同仁地渲染（将来若有单项禁用，不必改签名）；
+   * 保留该字段是为了让调用方对各项一视同仁地渲染（将来若有单项禁用，不必改签名）；
    * 但**不要**用它来表达「多选时重命名不可用」—— 那条必须由 menuItemsFor 直接不返回该项。
    */
   disabled: boolean
 }
 
-/** 单选时可用的全部动作，按菜单里的显示顺序排列。 */
-export const SINGLE_SELECTION_ACTIONS: readonly MenuActionId[] = ['rename', 'delete', 'download']
+/** 单选时可用的全部动作，按菜单里的显示顺序排列（破坏性操作放最末）。 */
+export const SINGLE_SELECTION_ACTIONS: readonly MenuActionId[] = ['copy', 'cut', 'rename', 'download', 'delete']
 
 /** 多选时可用的动作（重命名被整项剔除）。 */
-export const MULTI_SELECTION_ACTIONS: readonly MenuActionId[] = ['delete', 'download']
+export const MULTI_SELECTION_ACTIONS: readonly MenuActionId[] = ['copy', 'cut', 'download', 'delete']
 
 const LABEL_KEYS: Record<MenuActionId, MenuLabelKey> = {
+  copy: 'op.toolbar.copy',
+  cut: 'op.toolbar.cut',
   rename: 'op.toolbar.rename',
-  delete: 'op.toolbar.delete',
   download: 'op.toolbar.download',
+  delete: 'op.toolbar.delete',
 }
 
 function itemOf(id: MenuActionId): MenuItem {

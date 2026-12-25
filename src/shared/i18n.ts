@@ -18,6 +18,14 @@ const messages: Record<string, string> = {
   'devices.selectHint': '请选择左侧设备',
   'devices.summary': '共 {total} 台设备 · {online} 台在线',
   'devices.unauthorizedHint': '请在手机上允许 USB 调试',
+  'devices.offlineTitle': '设备已离线',
+  'devices.offlineHint': '「{name}」已断开连接，右侧文件管理已重置。请检查数据线或重新连接，设备上线后将自动恢复。',
+  'devices.offlineNotice': '设备「{name}」已离线，文件管理栏已重置',
+  'devices.unavailableTitle': '设备暂不可用',
+  'devices.unavailableHint': '「{name}」当前处于{status}状态，暂无法访问文件。请等待设备就绪后重试。',
+  'devices.switchOnline': '切换到在线设备：{name}',
+  'sidebar.resize': '调整设备侧栏宽度',
+  'sidebar.resizeHint': '拖动调整侧栏宽度，双击恢复默认',
   'devices.status.device': '在线',
   'devices.status.offline': '离线',
   'devices.status.unauthorized': '未授权',
@@ -113,10 +121,20 @@ const messages: Record<string, string> = {
   'op.toolbar.newFolder': '新建文件夹',
   'op.toolbar.rename': '重命名',
   'op.toolbar.delete': '删除',
-  'op.toolbar.copyTo': '复制到…',
-  'op.toolbar.moveTo': '移动到…',
+  'op.toolbar.copy': '复制',
+  'op.toolbar.cut': '剪切',
   'op.toolbar.refresh': '刷新',
   'op.toolbar.download': '下载到本地',
+  // ---- 文件剪贴板（复制 / 剪切 → 导航 → 粘贴）----
+  'op.clipboard.copyOne': '已复制「{name}」',
+  'op.clipboard.copyMany': '已复制 {count} 项（{name} 等）',
+  'op.clipboard.cutOne': '已剪切「{name}」',
+  'op.clipboard.cutMany': '已剪切 {count} 项（{name} 等）',
+  'op.clipboard.hintReady': '按 Ctrl+V 或点右侧按钮粘贴',
+  'op.clipboard.hintSameDir': '请进入其他目录后粘贴',
+  'op.clipboard.hintIntoSelf': '不能粘贴到所选文件夹自身内部',
+  'op.clipboard.pasteHere': '粘贴到此处',
+  'op.clipboard.moveHere': '移动到此处',
   // ---- P1：单机截图 / 录屏（工具条）----
   'capture.screenshot': '截图',
   'capture.record.start': '录屏',
@@ -133,13 +151,18 @@ const messages: Record<string, string> = {
   'mirror.waiting': '正在等待设备画面出现（首次启动约需 5～10 秒）…',
   'mirror.embedFailed': '投屏窗口已启动，但画面没能嵌进来：{reason}。请关掉这个窗口重试',
   'mirror.running': '投屏中',
-  // 侧边栏六个键的可见名（同时充当 title 与 aria-label）
+  // 侧边栏按键的可见名（同时充当 title 与 aria-label）
   'mirror.key.back': '返回',
   'mirror.key.home': '主页',
   'mirror.key.recents': '后台',
   'mirror.key.volumeDown': '音量减',
   'mirror.key.volumeUp': '音量加',
-  'mirror.key.power': '电源',
+  // 「电源键」是短按硬件电源键（亮屏/熄屏），和下面的关机不是一回事
+  'mirror.key.power': '电源键',
+  'mirror.power.shutdown': '关机',
+  'mirror.power.reboot': '重启',
+  'mirror.power.shutdown.confirm': '确定关机吗？设备会马上关闭，投屏会断开，需要重新开机后才能继续。',
+  'mirror.power.reboot.confirm': '确定重启吗？设备会马上重启，投屏会断开，开机后需要重新打开投屏。',
   // 横屏/竖屏提示：设备旋转后窗口不会自动转，必须让用户知道能自己调
   'mirror.hint': '若画面比例不对，请调整窗口大小',
 
@@ -161,6 +184,7 @@ const messages: Record<string, string> = {
   'apps.action.uninstall': '卸载',
   'apps.action.launch': '启动',
   'apps.pulled': '已拉取 {count} 个 APK 到本地',
+  'apps.pullQueued': '已加入传输队列（{count} 个 APK，进度见传输队列）',
   'apps.launched': '已发送启动指令',
   'apps.forceStopped': '已强制停止',
   'apps.cleared': '已清空应用数据',
@@ -194,7 +218,7 @@ const messages: Record<string, string> = {
   'log.install.done': '[{device}] {apk} 安装完成',
   'log.install.failed': '[{device}] {apk} 安装失败：{reason}',
   // 应用管理各动作（都带设备与包名：连着操作好几台/好几个包时才对得上）
-  'log.app.pulled': '[{device}] 拉取 {pkg} 的 {count} 个 APK 到本地',
+  'log.app.pulled': '[{device}] 已加入传输队列：拉取 {pkg} 的 {count} 个 APK',
   'log.app.launched': '[{device}] 已启动 {pkg}',
   'log.app.forceStopped': '[{device}] 已强制停止 {pkg}',
   'log.app.cleared': '[{device}] 已清空 {pkg} 的数据',
@@ -222,7 +246,6 @@ const messages: Record<string, string> = {
   'op.kind.rename': '重命名',
   'op.field.name': '名称',
   'op.field.namePlaceholder': '输入新的名称',
-  'op.field.dstPlaceholder': '输入设备上的目标目录，如 /sdcard/Download',
   'op.field.folderPlaceholder': '输入新文件夹的名字',
   'op.confirm': '确定',
   'op.cancel': '取消',
@@ -255,8 +278,6 @@ const messages: Record<string, string> = {
   'op.noSelection': '请先选中要操作的项',
   'op.newFolder.title': '新建文件夹',
   'op.rename.title': '重命名',
-  'op.copy.title': '复制到目录',
-  'op.move.title': '移动到目录',
   /*
    * 【R2-2】原文案是「请先在本地面板里选择一个目标文件夹」—— 本地面板已由用户裁决
    * 不再作为下载目标，文案必须跟着改，否则用户会去本地面板里找一个根本不生效的设置。
@@ -389,7 +410,31 @@ const messages: Record<string, string> = {
   'settings.about.unknown': '—',
   // ---- R2-2：多选可见入口 ----
   'files.toolbar.selectAll': '全选',
-  'files.selectHint': 'Ctrl 点击加选 · Shift 点击选区间 · Ctrl+A 全选 · Esc 取消选择',
+  'files.selectHint': 'Ctrl 点击加选 · Shift 点击选区间 · Ctrl+A 全选 · Ctrl+C/X/V 复制剪切粘贴 · Esc 取消',
+
+  // ---- 新版极简 UI 文案 ----
+  'nav.filesShort': '文件',
+  'devices.rightClickHint': '右键可投屏',
+  'devices.transport.usb': 'USB',
+  'devices.unauthorizedWaitTitle': '等待手机授权 USB 调试',
+  'files.upload': '上传',
+  'files.newFolderShort': '新建',
+  'files.clearSelection': '取消选择',
+  'files.dropToUpload': '松开鼠标上传到当前目录',
+  'apps.searchPlaceholder': '搜索已安装包名',
+  'apps.emptySearch': '没有匹配的应用',
+  'apps.count': '共 {count} 个第三方应用',
+  'batch.configurePush': '推送文件',
+  'batch.configureShell': '执行命令',
+  'batch.filesPicked': '已选 {count} 个文件',
+  'settings.group.download': '文件下载',
+  'settings.group.mirror': '投屏体验',
+  'settings.group.env': '运行环境与关于',
+  'settings.adb.ok': '运行正常',
+  'transfer.drawerTitle': '传输队列',
+  'transfer.emptyHint': '暂无传输任务，可直接拖入文件上传或双击文件下载',
+  'transfer.queueCount': '传输队列 ({count})',
+  'log.count': '日志 ({count})',
 }
 
 /**

@@ -38,14 +38,19 @@ function online(serial: string): DeviceSession {
 
 function harness(result: Result1, over: Partial<AppsServiceDeps> = {}) {
   const client = fakeClient(result)
+  const enqueued: Array<{ serial: string; src: string; dst: string }> = []
   const deps: AppsServiceDeps = {
     devices: { get: (serial) => (serial === 'GONE' ? undefined : online(serial)) },
     clientFor: () => client,
     adbPath: () => 'C:/adb.exe',
     defaultDstDir: () => LOCAL_DIR,
+    enqueueApkPull: (input) => {
+      enqueued.push(input)
+      return { id: 'task-' + enqueued.length }
+    },
     ...over,
   }
-  return { service: new AppsService(deps), client }
+  return { service: new AppsService(deps), client, enqueued }
 }
 
 describe('列表', () => {
@@ -105,8 +110,8 @@ describe('详情', () => {
   })
 })
 describe('拉取 APK', () => {
-  it('先 pm path 再逐个 pull（split APK 全拉，只拉 base 装不回去）', async () => {
-    const { service, client } = harness((args) => {
+  it('先 pm path 再逐个入传输队列（split APK 全拉，不再直接 adb pull）', async () => {
+    const { service, client, enqueued } = harness((args) => {
       const joined = args.join(' ')
       if (joined.includes('pm path')) {
         return { code: 0, stdout: 'package:/data/app/x/base.apk\r\npackage:/data/app/x/split_arm64.apk', stderr: '' }
@@ -115,23 +120,35 @@ describe('拉取 APK', () => {
     })
     const result = await service.pullApk('S1', 'com.tjh.uav.normal', LOCAL_DIR)
     expect(result.files).toHaveLength(2)
+    expect(result.taskIds).toEqual(['task-1', 'task-2'])
+    expect(enqueued).toHaveLength(2)
+    expect(enqueued.map((e) => e.src)).toEqual([
+      '/data/app/x/base.apk',
+      '/data/app/x/split_arm64.apk',
+    ])
+    expect(enqueued[0]?.dst).toContain('com.tjh.uav.normal-v')
+    expect(enqueued[0]?.dst.endsWith('-0-base.apk')).toBe(true)
+    expect(enqueued[1]?.dst.endsWith('-1-split_arm64.apk')).toBe(true)
     const args = client.args()
     expect(args[0]).toContain('pm path com.tjh.uav.normal')
-    expect(args.filter((a) => a.startsWith('pull '))).toHaveLength(2)
+    expect(args.filter((a) => a.startsWith('pull '))).toHaveLength(0)
   })
 
   it('pm path 没给出任何 apk 时报 E_NOT_FOUND（不是静默成功）', async () => {
-    const { service } = harness((args) =>
+    const { service, enqueued } = harness((args) =>
       args.join(' ').includes('pm path') ? { code: 0, stdout: '', stderr: '' } : { code: 0, stdout: '', stderr: '' },
     )
     await expect(service.pullApk('S1', 'com.absent', LOCAL_DIR)).rejects.toThrow('E_NOT_FOUND')
+    expect(enqueued).toHaveLength(0)
   })
 
-  it('pull 失败时抛错（不让用户以为拉到了）', async () => {
+  it('入队失败时抛错（不让用户以为已经入队）', async () => {
     const { service } = harness((args) => {
       const joined = args.join(' ')
       if (joined.includes('pm path')) return { code: 0, stdout: 'package:/data/app/x/base.apk', stderr: '' }
-      return { code: 1, stdout: '', stderr: 'Permission denied' }
+      return { code: 0, stdout: '', stderr: '' }
+    }, {
+      enqueueApkPull: async () => { throw new Error('E_NO_PERMISSION') },
     })
     await expect(service.pullApk('S1', 'com.a', LOCAL_DIR)).rejects.toThrow('E_NO_PERMISSION')
   })

@@ -110,6 +110,7 @@ function harness(options: { adbPath?: string; hasDevices?: boolean; over?: Parti
     // 本文件不测投屏/按键：空壳只为满足 HandlerDeps（见 tests/mirror-*.test.ts）
     ...stubMirrorDeps(),
     emitInstallProgress: () => undefined,
+    emitSettings: () => undefined,
     // 本文件不测拖拽：空壳只为满足 HandlerDeps（拖拽有 tests/drag-*.test.ts）
     drag: { dragOut: async () => ({ ok: true }) },
     ...options.over,

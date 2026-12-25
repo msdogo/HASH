@@ -1,143 +1,192 @@
-import { useEffect, useRef, useState } from 'react'
-import { FolderPlus, Pencil, Trash2, Copy, MoveRight, ArrowDownToLine, ListChecks, Search, X, Camera, CircleDot, Square, Smartphone } from 'lucide-react'
+import { useEffect, useRef } from 'react'
+import { FolderPlus, Pencil, Trash2, Copy, Scissors, ArrowDownToLine, ArrowUpFromLine, ListChecks, Search, X } from 'lucide-react'
 import { isSearchClearKey, isSearchFocusKey } from '@shared/file-view'
-import { t } from '@shared/i18n'
-
-/**
- * 文件操作工具条（任务 9）。
- *
- * 只做「按钮 → 回调」的转接，所有判断都在 FilesPage 与 @shared/op-view 里。
- * 每个按钮都带 title（中文 tooltip），且在没有选中项时禁用 ——
- * 让用户看到「这个按钮存在但现在用不了」，比让它消失更好：消失了就不知道有这功能。
- */
+import { t, tf } from '@shared/i18n'
 
 export interface FileToolbarProps {
-  /** 选中的名字（可能为空）。 */
   selectedCount: number
-  /** 有可用的当前目录（没有设备时全禁用）。 */
   ready: boolean
   onCreateFolder: () => void
   onRename: () => void
   onDelete: () => void
-  onCopyTo: () => void
-  onMoveTo: () => void
-  /** 裁决 7：下载入口（任务 8 遗留 I4）。 */
+  onCopy: () => void
+  onCut: () => void
   onDownload: () => void
-  /**
-   * 全选（R2-2：多选功能一直没有可见入口）。
-   *
-   * 它**不**按 selectedCount 禁用 —— 全选的意义就是「当前没有选中」，
-   * 禁用它等于把这条唯一的显式入口在最有用的时刻关掉。
-   */
   onSelectAll: () => void
-  /* ---- P1：单机截图 / 录屏 ---- */
-  /** 截图（截整块屏幕，与选中项无关）。 */
-  onScreenshot: () => void
-  /** 开始录屏。 */
-  onRecordStart: () => void
-  /** 停止录屏（按钮文案随之变化）。 */
-  onRecordStop: () => void
-  /** 当前是否正在录屏（决定按钮显示「录屏」还是「停止录屏」）。 */
-  recording: boolean
-  /* ---- P1 第三批：scrcpy 投屏 ---- */
-  /**
-   * 打开投屏窗口。
-   *
-   * 与截图/录屏同一判据（只受 ready 约束，与选中项无关）：
-   * 投的是整台设备的画面，跟选了几个文件没有关系。
-   */
-  onMirror: () => void
-  /*
-   * 【R10 删除】这里原本有一个 downloadHint（「没有本地目标目录」等提示）。
-   * 提示区现在统一在**底部传输栏**（TransferDock）—— 简报明确要求的位置。
-   * 两处都渲染等于同一句话在界面上下各闪一次，用户会以为发生了两件事。
-   * 提示的状态也随之搬进 transferStore.notice（TransferDock 与 FilesPage 是兄弟组件，
-   * 兄弟之间只能靠共享状态传话）。
-   */  /**
-   * R6：当前目录文件名过滤词（空串 = 不过滤）。
-   *
-   * 它放在工具条**右端**（与左侧的文件操作按钮用 ml-auto 隔开）：
-   * 左边是「对选中项做操作」，右边是「看哪些行」，两类动作语义不同，不该混排。
-   * 搜索框**不新增行高** —— 工具条本来就是一条 24px 左右的横条，右侧一直是空的。
-   */
+  onUpload?: () => void
+  onClearSelection?: () => void
+  onScreenshot?: () => void
+  onRecordStart?: () => void
+  onRecordStop?: () => void
+  onMirror?: () => void
+  recording?: boolean
   query: string
-  /** R6：改过滤词。空串由工具条的清除按钮 / Esc 发出。 */
   onQueryChange: (value: string) => void
+  /** 路径面包屑槽位（与搜索、新建、上传合并为一条清爽操作栏）。 */
+  breadcrumb?: React.ReactNode
+  /** 显示隐藏文件与刷新按钮槽位。 */
+  utilityButtons?: React.ReactNode
 }
 
 export function FileToolbar(props: FileToolbarProps) {
   const none = props.selectedCount === 0
   const disabled = !props.ready
+  const hasSelection = props.selectedCount > 0
+
   return (
-    <div className="flex items-center gap-0.5 border-b border-neutral-300 px-2 py-1">
-      <ToolButton icon={<FolderPlus className="h-3.5 w-3.5" />} label={t('op.toolbar.newFolder')} onClick={props.onCreateFolder} disabled={disabled} />
-      <ToolButton icon={<Pencil className="h-3.5 w-3.5" />} label={t('op.toolbar.rename')} onClick={props.onRename} disabled={disabled || none || props.selectedCount > 1} />
-      <ToolButton icon={<Copy className="h-3.5 w-3.5" />} label={t('op.toolbar.copyTo')} onClick={props.onCopyTo} disabled={disabled || none} />
-      <ToolButton icon={<MoveRight className="h-3.5 w-3.5" />} label={t('op.toolbar.moveTo')} onClick={props.onMoveTo} disabled={disabled || none} />
-      {/* 下载入口：任务 8 有队列能力但没界面入口（I4），这里补上 */}
-      <ToolButton icon={<ArrowDownToLine className="h-3.5 w-3.5" />} label={t('op.toolbar.download')} onClick={props.onDownload} disabled={disabled || none} />
-      {/*
-        * P1：截图 / 录屏。
-        *
-        * 两个按钮**不按选中项禁用**：截的是整块屏幕，与选了哪些文件无关。
-        * 只受 `disabled`（没有设备 / 没有可用目录）约束，与「全选」同一判据。
-        */}
-      <ToolButton
-        icon={<Camera className="h-3.5 w-3.5" />}
-        label={t('capture.screenshot')}
-        onClick={props.onScreenshot}
-        disabled={disabled}
-      />
-      <ToolButton
-        icon={props.recording ? <Square className="h-3.5 w-3.5" /> : <CircleDot className="h-3.5 w-3.5" />}
-        label={props.recording ? t('capture.record.stop') : t('capture.record.start')}
-        onClick={props.recording ? props.onRecordStop : props.onRecordStart}
-        disabled={disabled}
-        danger={props.recording}
-      />
-      {/* 投屏：打开一个独立的原生嵌入窗口，不改当前页、不改选中项 */}
-      <ToolButton
-        icon={<Smartphone className="h-3.5 w-3.5" />}
-        label={t('mirror.open')}
-        onClick={props.onMirror}
-        disabled={disabled}
-      />
-      {/*
-        * 全选（R2-2）。刻意只受 `disabled`（没有可用目录/没有设备）约束，
-        * **不**受 `none` 约束：没有任何选中项时正是它最该可点的时刻。
-        */}
-      <ToolButton icon={<ListChecks className="h-3.5 w-3.5" />} label={t('files.toolbar.selectAll')} onClick={props.onSelectAll} disabled={disabled} />
-      <span className="mx-1 h-3 w-px bg-neutral-200" />
-      <ToolButton
-        icon={<Trash2 className="h-3.5 w-3.5" />}
-        label={t('op.toolbar.delete')}
-        onClick={props.onDelete}
-        disabled={disabled || none}
-        danger
-      />
-      {/* 提示区不在这里：见 R10 的说明（统一在底部传输栏） */}
-      <SearchBox query={props.query} onQueryChange={props.onQueryChange} />
-    </div>
+    <>
+      <div className="flex shrink-0 items-center gap-2 border-b border-[#E5E8EB] bg-white px-5 py-2.5">
+        {props.breadcrumb}
+
+        <SearchBox query={props.query} onQueryChange={props.onQueryChange} />
+
+        {props.utilityButtons}
+
+        {props.breadcrumb === undefined && (
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={props.onSelectAll}
+            title={t('files.toolbar.selectAll')}
+            aria-label={t('files.toolbar.selectAll')}
+            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[#4E565E] transition-colors duration-150 hover:bg-[#EFF1F3] hover:text-[#141618] disabled:opacity-35"
+          >
+            <ListChecks className="h-4 w-4" aria-hidden="true" />
+          </button>
+        )}
+
+        <button
+          type="button"
+          disabled={disabled}
+          onClick={props.onCreateFolder}
+          title={t('op.toolbar.newFolder')}
+          aria-label={t('op.toolbar.newFolder')}
+          className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-[#D8DDE1] bg-white px-3 text-[13px] font-medium text-[#141618] transition-colors duration-150 hover:border-[#7C858E] hover:bg-[#F7F8F9] disabled:cursor-not-allowed disabled:opacity-40"
+        >
+          <FolderPlus className="h-3.5 w-3.5 text-[#4E565E]" aria-hidden="true" />
+          <span>{t('files.newFolderShort')}</span>
+        </button>
+
+        {props.onUpload !== undefined && (
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={props.onUpload}
+            title={t('transfer.upload')}
+            aria-label={t('transfer.upload')}
+            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-[#141618] px-3.5 text-[13px] font-semibold text-white transition-colors duration-150 hover:bg-[#282C30] disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            <ArrowUpFromLine className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>{t('files.upload')}</span>
+          </button>
+        )}
+      </div>
+
+      {/* 按需浮现的曜石黑多选操作条：始终固定居中，工业信号橙主操作 */}
+      <div
+        aria-hidden={!hasSelection}
+        className={
+          'absolute bottom-10 left-1/2 z-20 flex max-w-[calc(100%-24px)] -translate-x-1/2 items-center gap-0.5 overflow-x-auto rounded-xl border border-white/10 bg-[#141618] py-1.5 pl-3.5 pr-2 text-white shadow-[0_16px_36px_-8px_rgba(20,22,24,0.34),0_2px_8px_rgba(20,22,24,0.16)] transition-[transform,opacity] duration-200 ' +
+          (hasSelection ? 'pointer-events-auto translate-y-0 opacity-100' : 'pointer-events-none translate-y-4 opacity-0')
+        }
+      >
+        <span className="mr-1 whitespace-nowrap text-xs font-semibold tabular-nums">
+          {tf('files.selected', { count: props.selectedCount })}
+        </span>
+        <span className="mx-1 h-4 w-px bg-white/15" aria-hidden="true" />
+
+        <button
+          type="button"
+          disabled={disabled || none}
+          onClick={props.onDownload}
+          title={t('op.toolbar.download')}
+          aria-label={t('op.toolbar.download')}
+          className="inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-[7px] bg-[#E8491D] px-2.5 text-xs font-semibold text-white transition-colors duration-150 hover:bg-[#D23C14] disabled:opacity-40"
+        >
+          <ArrowDownToLine className="h-3.5 w-3.5" aria-hidden="true" />
+          <span>{t('op.toolbar.download')}</span>
+        </button>
+
+        <FloatActionButton
+          icon={<Copy className="h-3.5 w-3.5" aria-hidden="true" />}
+          label={t('op.toolbar.copy')}
+          onClick={props.onCopy}
+          disabled={disabled || none}
+        />
+        <FloatActionButton
+          icon={<Scissors className="h-3.5 w-3.5" aria-hidden="true" />}
+          label={t('op.toolbar.cut')}
+          onClick={props.onCut}
+          disabled={disabled || none}
+        />
+        {props.selectedCount <= 1 && (
+          <FloatActionButton
+            icon={<Pencil className="h-3.5 w-3.5" aria-hidden="true" />}
+            label={t('op.toolbar.rename')}
+            onClick={props.onRename}
+            disabled={disabled || none || props.selectedCount > 1}
+          />
+        )}
+        <FloatActionButton
+          icon={<Trash2 className="h-3.5 w-3.5" aria-hidden="true" />}
+          label={t('op.toolbar.delete')}
+          onClick={props.onDelete}
+          disabled={disabled || none}
+          danger
+        />
+
+        {props.onClearSelection !== undefined && (
+          <>
+            <span className="mx-1 h-4 w-px bg-white/15" aria-hidden="true" />
+            <button
+              type="button"
+              onClick={props.onClearSelection}
+              title={t('files.clearSelection')}
+              aria-label={t('files.clearSelection')}
+              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-white/75 transition-colors duration-150 hover:bg-white/15 hover:text-white"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </>
+        )}
+      </div>
+    </>
   )
 }
 
-/**
- * 当前目录文件名搜索框（R6）。
- *
- * 纯「输入框 → 回调」的转接：真正的过滤在 @shared/file-view 的 matchesQuery / filterEntries
- * 里（表驱动用例），这里不判断任何匹配逻辑 —— 组件里再写一遍就是两套规则，
- * 用户看到的行与「匹配 N」的计数会分叉。
- *
- * 两个快捷键的**判定**在 shared 的 isSearchFocusKey / isSearchClearKey 里（有单测）；
- * 这里只剩「把 window 上的 keydown 转过去」的接线，它在 SSR 下不执行，属已知无门禁。
- */
+function FloatActionButton(props: {
+  icon: React.ReactNode
+  label: string
+  onClick: () => void
+  disabled: boolean
+  danger?: boolean
+}) {
+  return (
+    <button
+      type="button"
+      disabled={props.disabled}
+      title={props.label}
+      aria-label={props.label}
+      onClick={props.onClick}
+      className={
+        'inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-md px-2 text-xs font-medium transition-colors duration-150 disabled:opacity-40 ' +
+        (props.danger === true
+          ? 'text-white/90 hover:bg-red-600 hover:text-white'
+          : 'text-white/90 hover:bg-white/15 hover:text-white')
+      }
+    >
+      {props.icon}
+      <span>{props.label}</span>
+    </button>
+  )
+}
+
 function SearchBox(props: { query: string; onQueryChange: (value: string) => void }) {
   const inputRef = useRef<HTMLInputElement | null>(null)
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
       if (!isSearchFocusKey(event)) return
-      // Ctrl+F 在浏览器/Electron 里是「页面查找」：不拦掉会弹出一个对我们列表无效的查找条
       event.preventDefault()
       inputRef.current?.focus()
       inputRef.current?.select()
@@ -147,8 +196,8 @@ function SearchBox(props: { query: string; onQueryChange: (value: string) => voi
   }, [])
 
   return (
-    <div className="ml-auto flex shrink-0 items-center gap-1 pl-2">
-      <Search className="h-3 w-3 shrink-0 text-neutral-400" aria-hidden="true" />
+    <div className="relative ml-auto w-[196px] shrink-0">
+      <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#7C858E]" aria-hidden="true" />
       <input
         ref={inputRef}
         type="text"
@@ -156,21 +205,15 @@ function SearchBox(props: { query: string; onQueryChange: (value: string) => voi
         spellCheck={false}
         aria-label={t('files.searchPlaceholder')}
         placeholder={t('files.searchPlaceholder')}
-        /* 受控输入的 onChange 在无 jsdom 工程里观测不到；过滤行为本身有纯函数用例 */
         onChange={(event) => { props.onQueryChange(event.target.value) }}
         onKeyDown={(event) => {
           if (!isSearchClearKey(event.key)) return
-          // Esc：清空并失焦，把焦点还给列表（否则紧接着的 Backspace/Enter 会被输入框吃掉）
           event.stopPropagation()
           props.onQueryChange('')
           event.currentTarget.blur()
         }}
-        className="w-40 rounded border border-neutral-300 bg-white px-1.5 py-0.5 text-[11px] text-neutral-900 placeholder:text-neutral-400 focus:border-neutral-400 focus:outline-none"
+        className="h-8 w-full rounded-lg border border-[#E5E8EB] bg-[#EFF1F3] pl-8 pr-7 text-[13px] text-[#141618] outline-none transition-colors duration-150 placeholder:text-[#7C858E] focus:border-[#E8491D] focus:bg-white"
       />
-      {/*
-        * 清除按钮只在有内容时出现：空输入框配一个叉号是没有信息的装饰。
-        * 点击态由 onMouseDown 的 preventDefault 保证输入框不会先失焦再回填。
-      */}
       {props.query !== '' && (
         <button
           type="button"
@@ -178,43 +221,11 @@ function SearchBox(props: { query: string; onQueryChange: (value: string) => voi
           aria-label={t('files.searchClear')}
           onMouseDown={(event) => { event.preventDefault() }}
           onClick={() => { props.onQueryChange('') }}
-          className="shrink-0 rounded p-0.5 text-neutral-500 hover:bg-neutral-200 hover:text-neutral-900"
+          className="absolute right-1.5 top-1/2 flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded text-[#7C858E] hover:bg-[#E5E8EB] hover:text-[#141618]"
         >
           <X className="h-3 w-3" aria-hidden="true" />
         </button>
       )}
     </div>
-  )
-}
-
-function ToolButton(props: {
-  icon: React.ReactNode
-  label: string
-  onClick: () => void
-  disabled: boolean
-  danger?: boolean
-}) {
-  const [pressed, setPressed] = useState(false)
-  return (
-    <button
-      type="button"
-      disabled={props.disabled}
-      title={props.label}
-      aria-label={props.label}
-      onMouseDown={() => { setPressed(true) }}
-      onMouseUp={() => { setPressed(false) }}
-      onMouseLeave={() => { setPressed(false) }}
-      onClick={props.onClick}
-      className={
-        'flex items-center gap-1 rounded px-1.5 py-1 text-[11px] disabled:opacity-30 ' +
-        (props.danger
-          ? 'text-red-700 hover:bg-red-50'
-          : 'text-neutral-600 hover:bg-neutral-200 hover:text-neutral-900') +
-        (pressed ? ' bg-neutral-200' : '')
-      }
-    >
-      {props.icon}
-      <span className="hidden xl:inline">{props.label}</span>
-    </button>
   )
 }

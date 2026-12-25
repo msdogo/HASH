@@ -28,26 +28,32 @@ const FACTS: FsRemoveFactsData = {
 interface Fake {
   removeFacts: ReturnType<typeof vi.fn>
   remove: ReturnType<typeof vi.fn>
+  copy: ReturnType<typeof vi.fn>
+  move: ReturnType<typeof vi.fn>
   enqueue: ReturnType<typeof vi.fn>
   restore: () => void
 }
 
-/** 装一个只有本次用到的三件套的假 window.api。 */
+/** 装一个只有本次用到的假 window.api。 */
 function installFakeApi(over: { facts?: FsRemoveFactsData; factsError?: string; enqueueError?: string } = {}): Fake {
   const removeFacts = vi.fn(async () => (over.factsError === undefined
     ? { ok: true, data: over.facts ?? FACTS }
     : { ok: false, error: over.factsError }))
   const remove = vi.fn(async () => ({ ok: true, data: { results: [] } }))
+  const copy = vi.fn(async () => ({ ok: true, data: { results: [{ name: 'a.txt', ok: true }] } }))
+  const move = vi.fn(async () => ({ ok: true, data: { results: [{ name: 'a.txt', ok: true }] } }))
   const enqueue = vi.fn(async () => (over.enqueueError === undefined
     ? { ok: true, data: {} }
     : { ok: false, error: over.enqueueError }))
-  const api = { fs: { removeFacts, remove }, transfer: { enqueue } } as unknown as DshApi
+  const api = { fs: { removeFacts, remove, copy, move }, transfer: { enqueue } } as unknown as DshApi
   const holder = globalThis as unknown as { window?: { api: DshApi } }
   const previous = holder.window
   holder.window = { api }
   return {
     removeFacts,
     remove,
+    copy,
+    move,
     enqueue,
     restore: () => {
       holder.window = previous
@@ -127,5 +133,63 @@ describe('终审 I-1 邻接：opStore.download 真的走传输队列', () => {
     // 复位之后才允许打开对话框
     useOpStore.getState().open({ type: 'openConfirm', kind: 'newFolder', targets: [] })
     expect(useOpStore.getState().dialog?.kind).toBe('newFolder')
+  })
+})
+
+describe('文件剪贴板：opStore.paste 真调 fs.copy / fs.move 并遵循保留策略', () => {
+  it('复制粘贴走 window.api.fs.copy，成功后保留剪贴板以便连续粘贴', async () => {
+    const { useOpStore } = await import('../src/store/opStore')
+    const { createClipboard } = await import('../src/shared/clipboard')
+    const clip = createClipboard({ mode: 'copy', serial: 'DEV1', sourceDir: '/sdcard/A', targets: ['/sdcard/A/a.txt'] })
+    useOpStore.setState({ dialog: null, busy: false, lastSummary: null, clipboard: clip })
+
+    const ran = await useOpStore.getState().paste('DEV1', '/sdcard/B')
+
+    expect(ran).toBe(true)
+    expect(fake.copy).toHaveBeenCalledTimes(1)
+    expect(fake.copy).toHaveBeenCalledWith({ serial: 'DEV1', sources: ['/sdcard/A/a.txt'], dstDir: '/sdcard/B' })
+    expect(fake.move).not.toHaveBeenCalled()
+    expect(useOpStore.getState().clipboard).toBeNull()
+    expect(useOpStore.getState().lastSummary?.ok).toBe(1)
+  })
+
+  it('剪切粘贴走 window.api.fs.move，完成后自动清空剪贴板', async () => {
+    const { useOpStore } = await import('../src/store/opStore')
+    const { createClipboard } = await import('../src/shared/clipboard')
+    const clip = createClipboard({ mode: 'cut', serial: 'DEV1', sourceDir: '/sdcard/A', targets: ['/sdcard/A/a.txt'] })
+    useOpStore.setState({ dialog: null, busy: false, lastSummary: null, clipboard: clip })
+
+    const ran = await useOpStore.getState().paste('DEV1', '/sdcard/B')
+
+    expect(ran).toBe(true)
+    expect(fake.move).toHaveBeenCalledTimes(1)
+    expect(fake.move).toHaveBeenCalledWith({ serial: 'DEV1', sources: ['/sdcard/A/a.txt'], dstDir: '/sdcard/B' })
+    expect(useOpStore.getState().clipboard).toBeNull()
+  })
+
+  it('剪切粘贴全部失败时也清空剪贴板（收起提示条）', async () => {
+    const { useOpStore } = await import('../src/store/opStore')
+    const { createClipboard } = await import('../src/shared/clipboard')
+    fake.move.mockResolvedValueOnce({ ok: true, data: { results: [{ name: 'a.txt', ok: false, code: 'E_ALREADY_EXISTS' }] } })
+    const clip = createClipboard({ mode: 'cut', serial: 'DEV1', sourceDir: '/sdcard/A', targets: ['/sdcard/A/a.txt'] })
+    useOpStore.setState({ dialog: null, busy: false, lastSummary: null, clipboard: clip })
+
+    const ran = await useOpStore.getState().paste('DEV1', '/sdcard/B')
+
+    expect(ran).toBe(true)
+    expect(useOpStore.getState().clipboard).toBeNull()
+    expect(useOpStore.getState().lastSummary?.failed).toBe(1)
+  })
+
+  it('同目录或贴入自身子目录被拦截：不调 IPC 且返回 false', async () => {
+    const { useOpStore } = await import('../src/store/opStore')
+    const { createClipboard } = await import('../src/shared/clipboard')
+    const clip = createClipboard({ mode: 'copy', serial: 'DEV1', sourceDir: '/sdcard/A', targets: ['/sdcard/A/dir1'] })
+    useOpStore.setState({ dialog: null, busy: false, lastSummary: null, clipboard: clip })
+
+    expect(await useOpStore.getState().paste('DEV1', '/sdcard/A')).toBe(false)
+    expect(await useOpStore.getState().paste('DEV1', '/sdcard/A/dir1/sub')).toBe(false)
+    expect(fake.copy).not.toHaveBeenCalled()
+    expect(fake.move).not.toHaveBeenCalled()
   })
 })

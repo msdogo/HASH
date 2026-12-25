@@ -88,6 +88,7 @@ function harness(over: Partial<HandlerDeps> = {}, options: { hasDevice?: boolean
     closeWindowOf: () => undefined,
     openSettings: () => undefined,
     emitInstallProgress: () => undefined,
+    emitSettings: () => undefined,
     // 本文件不测投屏/按键：空壳只为满足 HandlerDeps（见 tests/mirror-*.test.ts）
     ...stubMirrorDeps(),
     transfer: {
@@ -217,6 +218,7 @@ describe('transfer:begin-drag-out 的前置检查', () => {
     closeWindowOf: () => undefined,
     openSettings: () => undefined,
     emitInstallProgress: () => undefined,
+    emitSettings: () => undefined,
     // 本文件不测投屏/按键：空壳只为满足 HandlerDeps（见 tests/mirror-*.test.ts）
     ...stubMirrorDeps(),
         transfer: {

@@ -173,9 +173,11 @@ describe('任务 9：文件操作与本地双栏契约（静态断言）', () =>
   const OP_SOURCES = [
     'src/components/FileToolbar.tsx',
     'src/components/OpDialog.tsx',
+    'src/components/ClipboardBar.tsx',
     'src/pages/FilesPage.tsx',
     'src/store/opStore.ts',
     'src/shared/op-view.ts',
+    'src/shared/clipboard.ts',
     'src/shared/fs-ops.ts',
     'src/shared/path-guard.ts',
     'src/shared/file-ops.ts',
@@ -193,7 +195,7 @@ describe('任务 9：文件操作与本地双栏契约（静态断言）', () =>
   })
 
   it('新增组件文案全部走 i18n（无硬编码中文）', () => {
-    for (const rel of ['src/components/FileToolbar.tsx', 'src/components/OpDialog.tsx']) {
+    for (const rel of ['src/components/FileToolbar.tsx', 'src/components/OpDialog.tsx', 'src/components/ClipboardBar.tsx', 'src/shared/clipboard.ts']) {
       const source = read(rel)
       const noComments = source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
       const hanInCode = /['"`>][^'"`<]*[\u4e00-\u9fff][^'"`<]*['"`<]/.test(noComments)

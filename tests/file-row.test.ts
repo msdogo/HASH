@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { ROW_ACTIVE_CLASS, ROW_IDLE_CLASS, ROW_FOCUS_CLASS, rowClassName } from '../src/shared/file-row'
+import { ROW_ACTIVE_CLASS, ROW_CUT_CLASS, ROW_IDLE_CLASS, ROW_FOCUS_CLASS, rowClassName } from '../src/shared/file-row'
 
 /*
  * R4 事项 3 的门禁：**多选时那圈黄框**。
@@ -75,5 +75,11 @@ describe('R4-3 rowClassName：去掉鼠标焦点的黄框，保留键盘焦点�
     expect(tokens).toContain('select-none')
     // 行高由内联 style 的 ROW_HEIGHT 决定，class 里不该再出现高度
     for (const token of tokens) expect(token.startsWith('h-')).toBe(false)
+  })
+
+  it('剪切中的行带半透明类（ROW_CUT_CLASS），普通行不带', () => {
+    expect(classes(rowClassName(false, false, true))).toContain(ROW_CUT_CLASS)
+    expect(classes(rowClassName(true, false, true))).toContain(ROW_CUT_CLASS)
+    expect(classes(rowClassName(false, false, false))).not.toContain(ROW_CUT_CLASS)
   })
 })

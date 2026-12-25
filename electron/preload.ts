@@ -9,6 +9,7 @@ import type {
   CaptureRecordStopInput,
   CaptureScreenshotInput,
   DeviceKeyeventInput,
+  DevicePowerInput,
   DeviceRotateInput,
   MirrorStartInput,
   MirrorStopInput,
@@ -227,6 +228,14 @@ export function buildApi(deps: PreloadDeps): DshApi {
        */
       setDeviceCwd: (payload: SettingsSetDeviceCwdInput): Promise<IpcResult<void>> =>
         deps.invoke(CH.SETTINGS_SET_DEVICE_CWD, payload) as Promise<IpcResult<void>>,
+      /** 订阅设置变更推送（跨窗口同步）；返回退订函数。 */
+      onChanged: (callback: (data: SettingsData) => void): (() => void) => {
+        const listener = (_event: unknown, payload: unknown): void => {
+          callback(payload as SettingsData)
+        }
+        deps.on(CH.SETTINGS_CHANGED, listener)
+        return () => { deps.off(CH.SETTINGS_CHANGED, listener) }
+      },
     },
     transfer: {
       /** 加入传输队列。 */
@@ -321,9 +330,9 @@ export function buildApi(deps: PreloadDeps): DshApi {
       /** 单个应用详情。 */
       detail: (payload: AppsDetailInput): Promise<IpcResult<AppDetail>> =>
         deps.invoke(CH.APPS_DETAIL, payload) as Promise<IpcResult<AppDetail>>,
-      /** 拉取 APK 到本地。 */
-      pullApk: (payload: AppsPullApkInput): Promise<IpcResult<{ packageName: string; files: string[] }>> =>
-        deps.invoke(CH.APPS_PULL_APK, payload) as Promise<IpcResult<{ packageName: string; files: string[] }>>,
+      /** 拉取 APK 到本地（入传输队列，进度见底栏）。 */
+      pullApk: (payload: AppsPullApkInput): Promise<IpcResult<{ packageName: string; files: string[]; taskIds: string[] }>> =>
+        deps.invoke(CH.APPS_PULL_APK, payload) as Promise<IpcResult<{ packageName: string; files: string[]; taskIds: string[] }>>,
       /** 安装本地 APK。 */
       install: (payload: AppsInstallInput): Promise<IpcResult<void>> =>
         deps.invoke(CH.APPS_INSTALL, payload) as Promise<IpcResult<void>>,
@@ -360,6 +369,11 @@ export function buildApi(deps: PreloadDeps): DshApi {
        */
       pressKey: (payload: DeviceKeyeventInput): Promise<IpcResult<void>> =>
         deps.invoke(CH.DEVICE_KEYEVENT, payload) as Promise<IpcResult<void>>,
+      /**
+       * 关机或重启。载荷里的 action 只有 shutdown / reboot 两个枚举。
+       */
+      power: (payload: DevicePowerInput): Promise<IpcResult<void>> =>
+        deps.invoke(CH.DEVICE_POWER, payload) as Promise<IpcResult<void>>,
       /**
        * 切横竖屏。载荷只有 serial，方向由主进程决定（见 api-contract 的说明）。
        */

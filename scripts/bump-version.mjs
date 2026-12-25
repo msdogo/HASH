@@ -100,6 +100,21 @@ if (formatSemVer(next) === pkg.version && !force) {
 const previousText = pkg.version
 pkg.version = nextText
 writeFileSync(PKG, JSON.stringify(pkg, null, 2) + '\n', 'utf8')
+
+// 同步版本号到 Tauri 配置（若存在），保持单源一致
+const tauriConfPath = path.join(ROOT, 'src-tauri', 'tauri.conf.json')
+if (existsSync(tauriConfPath)) {
+  const conf = JSON.parse(readFileSync(tauriConfPath, 'utf8'))
+  conf.version = nextText
+  writeFileSync(tauriConfPath, JSON.stringify(conf, null, 2) + '\n', 'utf8')
+}
+const cargoTomlPath = path.join(ROOT, 'src-tauri', 'Cargo.toml')
+if (existsSync(cargoTomlPath)) {
+  const toml = readFileSync(cargoTomlPath, 'utf8')
+  const updated = toml.replace(/^version\s*=\s*"[^"]*"/m, 'version = "' + nextText + '"')
+  writeFileSync(cargoTomlPath, updated, 'utf8')
+}
+
 writeInfo({ ...info, lastBumpCommit: head, lastBumpVersion: nextText })
 
 console.log('[bump-version] ' + previousText + ' → ' + nextText + '  (' + kindLabel + ')')

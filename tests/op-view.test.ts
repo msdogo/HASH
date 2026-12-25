@@ -124,13 +124,11 @@ describe('确认按钮的可用性（组件与测试共用同一个 canConfirm�
     expect(canConfirm(state)).toBe(true)
   })
 
-  it('重命名 / 复制 / 移动必须有选中项', () => {
-    for (const kind of ['rename', 'copy', 'move'] as const) {
-      const empty = opReducer(EMPTY_OP_STATE, { type: 'openConfirm', kind, targets: [] })
-      expect(canConfirm(empty), kind).toBe(false)
-      const withOne = opReducer(EMPTY_OP_STATE, { type: 'openConfirm', kind, targets: ['/sdcard/a'] })
-      expect(canConfirm(withOne), kind).toBe(true)
-    }
+  it('重命名必须有选中项', () => {
+    const empty = opReducer(EMPTY_OP_STATE, { type: 'openConfirm', kind: 'rename', targets: [] })
+    expect(canConfirm(empty)).toBe(false)
+    const withOne = opReducer(EMPTY_OP_STATE, { type: 'openConfirm', kind: 'rename', targets: ['/sdcard/a'] })
+    expect(canConfirm(withOne)).toBe(true)
   })
 
   it('忙碌时一律不可确认（包括新建）', () => {
@@ -153,7 +151,7 @@ describe('isDestructive：只有删除算破坏性操作', () => {
   })
 
   it('其余 kind → false（写死 true 会在这里红）', () => {
-    for (const kind of ['newFolder', 'rename', 'copy', 'move'] as const) {
+    for (const kind of ['newFolder', 'rename'] as const) {
       expect(isDestructive({ kind, targets: ['/sdcard/a'] }), kind).toBe(false)
     }
   })

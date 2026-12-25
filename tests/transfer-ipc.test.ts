@@ -90,6 +90,7 @@ function harness(over: Partial<HandlerDeps> = {}, hasDevice = true): Harness {
     // 本文件不测投屏/按键：空壳只为满足 HandlerDeps（见 tests/mirror-*.test.ts）
     ...stubMirrorDeps(),
     emitInstallProgress: () => undefined,
+    emitSettings: () => undefined,
     drag: fakeDrag(),
     transfer: {
       enqueue: async (input) => {

@@ -2,24 +2,34 @@
 @tailwind components;
 @tailwind utilities;
 
-body {
-  background: #f7f8fa;
-  color: #171717;
+:root {
+  --bg-window: #ffffff;
+  --bg-chassis: #e9ecee;
+  --bg-subtle: #f7f8f9;
+  --bg-well: #eff1f3;
+  --bg-active: #fff4f0;
+  --border-hairline: #e5e8eb;
+  --border-strong: #d8dde1;
+  --ink-primary: #141618;
+  --ink-secondary: #4e565e;
+  --ink-muted: #7c858e;
+  --accent: #e8491d;
+  --accent-hover: #d23c14;
+  --accent-soft: #fff4f0;
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-/*
- * 滚动条统一成应用自己的样式。
- *
- * 为什么必须改：Windows 原生滚动条（那道灰白相间的宽条）在日志栏、
- * 文件列表这些窄区域里会直接截断内容宽度，视觉上也与界面其余部分完全脱节 ——
- * 它看起来像「外部控件嵌进来了」，而不是这个应用的一部分。
- *
- * 做法：轨道透明、滑块浅灰细条、悬停加深。宽度 8px 是「能拖得住」与
- * 「不挤占内容」之间的折中（原生是 17px）。
- */
+body {
+  background: var(--bg-chassis);
+  color: var(--ink-primary);
+  font-family: "Inter", "PingFang SC", "Microsoft YaHei UI", "Segoe UI", system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* 细窄柔和滚动条：贴合钛银机能桌面工具风格 */
 ::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+  width: 6px;
+  height: 6px;
 }
 
 ::-webkit-scrollbar-track {
@@ -27,15 +37,14 @@ body {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #d4d4d4;
-  border-radius: 4px;
+  background: #cdd3d8;
+  border-radius: 3px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #a3a3a3;
+  background: #a4adb5;
 }
 
-/* 滚动条两端的箭头按钮同样去掉：它们只在老式 Windows 界面里才合理。 */
 ::-webkit-scrollbar-button {
   display: none;
 }
@@ -58,5 +67,12 @@ body {
     transform: var(--mirror-spin);
     filter: blur(0px);
     opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
   }
 }

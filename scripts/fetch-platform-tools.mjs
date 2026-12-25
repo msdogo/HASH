@@ -15,7 +15,7 @@
  */
 import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, rmSync, statSync, writeFileSync, readdirSync, copyFileSync } from 'node:fs'
+import { existsSync, mkdirSync, rmSync, statSync, writeFileSync, readdirSync, copyFileSync, chmodSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
@@ -23,7 +23,12 @@ const ROOT = path.resolve(import.meta.dirname, '..')
 const DEST = path.join(ROOT, 'resources', 'platform-tools')
 const EXE = process.platform === 'win32' ? 'adb.exe' : 'adb'
 const EXE_PATH = path.join(DEST, EXE)
-const ZIP_URL = 'https://dl.google.com/android/repository/platform-tools-latest-windows.zip'
+const PLATFORM_ZIP_MAP = {
+  win32: 'https://dl.google.com/android/repository/platform-tools-latest-windows.zip',
+  darwin: 'https://dl.google.com/android/repository/platform-tools-latest-darwin.zip',
+  linux: 'https://dl.google.com/android/repository/platform-tools-latest-linux.zip',
+}
+const ZIP_URL = PLATFORM_ZIP_MAP[process.platform] ?? PLATFORM_ZIP_MAP.linux
 const LOCAL_ZIP = process.env.ADB_PLATFORM_TOOLS_ZIP ?? ''
 
 /** 失败信号：由 fail() 抛出，让 main 的 finally 有机会清理临时目录。 */
@@ -146,6 +151,9 @@ async function main() {
 
     // 4) 校验：文件真的在，而且真的能跑（跑不起来的内置 adb 等于没有）
     if (!existsSync(EXE_PATH)) fail('解压后没有找到 ' + EXE_PATH + '，zip 结构不符合预期。')
+    if (process.platform !== 'win32') {
+      chmodSync(EXE_PATH, 0o755)
+    }
     const version = probeAdbVersion(EXE_PATH)
     if (version === null) fail('内置 adb 存在但无法执行（' + EXE_PATH + '）。')
     console.log('[内置 adb] 就绪：' + EXE_PATH)

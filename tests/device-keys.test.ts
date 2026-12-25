@@ -120,6 +120,51 @@ describe('createKeyService', () => {
     expect(client.calls).toHaveLength(0)
   })
 
+  it('重启走 adb reboot，关机走 shell reboot -p', async () => {
+    const client = fakeClient({ code: 0, stdout: '', stderr: '' })
+    const svc = createKeyService({
+      devices: makeDevices({ S1: online('S1') }),
+      clientFor: () => client,
+      adbPath: () => 'adb.exe',
+    })
+    await svc.powerAction('S1', 'reboot')
+    await svc.powerAction('S1', 'shutdown')
+    expect(client.calls[0]).toEqual(['reboot'])
+    expect(client.calls[1]).toEqual(['shell', 'reboot', '-p'])
+  })
+
+  it('关机时设备已断开（非 0 + 断链文案）不算失败', async () => {
+    const client = fakeClient({ code: 1, stdout: '', stderr: 'error: closed' })
+    const svc = createKeyService({
+      devices: makeDevices({ S1: online('S1') }),
+      clientFor: () => client,
+      adbPath: () => 'adb.exe',
+    })
+    await svc.powerAction('S1', 'shutdown')
+    expect(client.calls).toHaveLength(1)
+  })
+
+  it('关机命令被拒绝（非断链的非 0）→ E_DEVICE_OFFLINE', async () => {
+    const client = fakeClient({ code: 1, stdout: '', stderr: 'reboot: Permission denied' })
+    const svc = createKeyService({
+      devices: makeDevices({ S1: online('S1') }),
+      clientFor: () => client,
+      adbPath: () => 'adb.exe',
+    })
+    await expect(svc.powerAction('S1', 'reboot')).rejects.toThrow(E_DEVICE_OFFLINE)
+  })
+
+  it('电源动作的注入尝试被拒绝，且不发命令', async () => {
+    const client = fakeClient({ code: 0, stdout: '', stderr: '' })
+    const svc = createKeyService({
+      devices: makeDevices({ S1: online('S1') }),
+      clientFor: () => client,
+      adbPath: () => 'adb.exe',
+    })
+    await expect(svc.powerAction('S1', 'reboot -p; rm -rf /' as never)).rejects.toThrow(E_BAD_ARGS)
+    expect(client.calls).toHaveLength(0)
+  })
+
   it('adb 命令非 0 退出 → E_DEVICE_OFFLINE', async () => {
     const client = fakeClient({ code: 1, stdout: '', stderr: 'error: device offline' })
     const svc = createKeyService({
