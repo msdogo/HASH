@@ -14,6 +14,7 @@ import {
   isProtectedTransferPath,
   isRemoteInside,
   normalizeLocalPath,
+  numberedSiblingName,
   remoteBaseName,
   remoteJoin,
   remoteParent,
@@ -479,5 +480,21 @@ describe('第 3 轮复审 N-2：受保护后代不能被存储别名绕过', () 
       expect(isProtectedTransferPath(alias + '/Android/data'), alias).toBe(true)
       expect(isProtectedTransferPath(alias + '/Download'), alias).toBe(false)
     }
+  })
+})
+
+describe('numberedSiblingName：同名冲突时的序号候选名', () => {
+  it('index 0 返回原名', () => {
+    expect(numberedSiblingName('photo.jpg', 0)).toBe('photo.jpg')
+  })
+
+  it('有扩展名时序号插在主干与扩展名之间', () => {
+    expect(numberedSiblingName('photo.jpg', 1)).toBe('photo (1).jpg')
+    expect(numberedSiblingName('photo.jpg', 2)).toBe('photo (2).jpg')
+  })
+
+  it('无扩展名或点前缀名 → 序号接在末尾', () => {
+    expect(numberedSiblingName('DOWNLOAD', 1)).toBe('DOWNLOAD (1)')
+    expect(numberedSiblingName('.gitignore', 1)).toBe('.gitignore (1)')
   })
 })

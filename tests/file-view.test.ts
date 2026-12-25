@@ -23,6 +23,7 @@ import {
   searchSummary,
   rangeNames,
   selectModeOf,
+  shiftWheelVerticalDelta,
   isMetaKnown,
   isOpenKey,
   joinEntryPath,
@@ -2171,5 +2172,33 @@ describe('多选增强：rangeNames 的边界', () => {
 
   it('anchor 与目标是同一项 → 只有它自己', () => {
     expect(rangeNames(['a', 'b'], 'b', 'b')).toEqual(['b'])
+  })
+})
+
+describe('shiftWheelVerticalDelta：按住 Shift 滚轮时支持纵向滚动', () => {
+  it('未按 Shift 或同时按 Ctrl/Meta/Alt 时返回 0（交由浏览器原生处理）', () => {
+    expect(shiftWheelVerticalDelta({ shiftKey: false, deltaX: 0, deltaY: 100 }, 500)).toBe(0)
+    expect(shiftWheelVerticalDelta({ shiftKey: true, ctrlKey: true, deltaX: 100, deltaY: 0 }, 500)).toBe(0)
+    expect(shiftWheelVerticalDelta({ shiftKey: true, metaKey: true, deltaX: 100, deltaY: 0 }, 500)).toBe(0)
+    expect(shiftWheelVerticalDelta({ shiftKey: true, altKey: true, deltaX: 100, deltaY: 0 }, 500)).toBe(0)
+  })
+
+  it('Windows/Chromium 重映射成 deltaX（deltaY=0）时还原为纵向像素增量', () => {
+    expect(shiftWheelVerticalDelta({ shiftKey: true, deltaX: 100, deltaY: 0, deltaMode: 0 }, 500)).toBe(100)
+    expect(shiftWheelVerticalDelta({ shiftKey: true, deltaX: -120, deltaY: 0, deltaMode: 0 }, 500)).toBe(-120)
+  })
+
+  it('若驱动直接给出 deltaY 非 0 时优先使用 deltaY', () => {
+    expect(shiftWheelVerticalDelta({ shiftKey: true, deltaX: 10, deltaY: 80, deltaMode: 0 }, 500)).toBe(80)
+  })
+
+  it('按行（deltaMode=1）与按页（deltaMode=2）正确换算为像素', () => {
+    expect(shiftWheelVerticalDelta({ shiftKey: true, deltaX: 3, deltaY: 0, deltaMode: 1 }, 500)).toBe(3 * ROW_HEIGHT)
+    expect(shiftWheelVerticalDelta({ shiftKey: true, deltaX: 1, deltaY: 0, deltaMode: 2 }, 420)).toBe(420)
+  })
+
+  it('增量为 0 或非法数值时返回 0', () => {
+    expect(shiftWheelVerticalDelta({ shiftKey: true, deltaX: 0, deltaY: 0 }, 500)).toBe(0)
+    expect(shiftWheelVerticalDelta({ shiftKey: true, deltaX: Number.NaN, deltaY: 0 }, 500)).toBe(0)
   })
 })

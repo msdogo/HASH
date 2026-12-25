@@ -6,49 +6,13 @@ import type { OpSummary } from '@shared/fs-ops'
 import { createAutoDismissTimer } from '@shared/notice-auto-dismiss'
 import { useOpStore } from '@/store/opStore'
 
-/**
- * 文件操作对话框（新建 / 重命名 / 复制 / 移动 / 删除）。
- *
- * ===== 裁决 1：删除的确认框必须说清三件事 =====
- * 1.「将删除 N 项」—— 数字来自主进程的实际检查（fs:remove-facts），不是界面自己数；
- * 2. **选中里有文件夹** —— 目录会连内容一起删，这句话是用户唯一的警报；
- * 3.「N 项不会删除」—— 被安全策略拒绝的只报数量，不逐条列名字。
- *
- * 不列文件名：名字列表不参与核对，列出来只会让多选时的确认框又长又慢。
- *
- * 组件里不做判断：能否确认、是否破坏性操作全部来自 @shared/op-view（有单测）。
- */
-
 export interface OpDialogProps {
   serial: string
   cwd: string
   onRefresh: () => void
-  /**
-   * 渲染期注入（终审 I-5，与 OverviewPage 的 initial 同一手法）。
-   *
-   * 为什么需要：确认框里「数量 / 前 3 个名字 / 是否非空」这块事实以前只有
-   * 「源码里有 tf('op.delete.count'」这类文本断言守着 —— 而把调用点整块换成 null
-   * 之后全量 1164 仍全绿（终审实测）。zustand 的 useSyncExternalStore 在 SSR 下取
-   * 初始快照，renderToStaticMarkup 里 setState 反映不到渲染结果，所以必须允许注入。
-   *
-   * 生产不传 → 与改前逐字相同（读 store）。
-   */
   initial?: Partial<{ dialog: OpDialog | null; lastSummary: OpSummary | null }>
 }
 
-/**
- * 决定「这一屏渲染哪个对话框 / 哪份结果」：没传 initial 时**必须**读 store。
- *
- * 【合并前复审 J / 生产路径门禁】为什么单列成纯函数：
- * 复审实测变异 `props.initial === undefined ? storeDialog : …` → `? null : …`
- * （生产上确认框永远不弹）后 **1203 全绿、tsc 0** —— 注入点写错时没有任何用例会红。
- * 抽成纯函数后 tests/component-wiring.test.tsx 直接断言
- * 「initial 为 undefined → 原样返回 store 的两份引用」与「initial 给了就以它为准」，
- * 方向写反或退化成 null 都会红。
- *
- * 语义保留改前的 `=== undefined`（不是 `??`）：传 `initial={{}}` 时应得到 null
- * 而不是偷读 store —— 否则测试里「显式要求空对话框」根本表达不出来。
- */
 export function pickDialogState(
   initial: OpDialogProps['initial'],
   store: { dialog: OpDialog | null; lastSummary: OpSummary | null },
@@ -66,18 +30,9 @@ export function OpDialogHost(props: OpDialogProps) {
     lastSummary: storeLastSummary,
   })
 
-  /*
-   * 【R5 事项 1】「N 项全部成功」2 秒后自动消失，有失败项时不自动消失（用户裁决）。
-   *
-   * 判断与计时器**都在 @shared/notice-auto-dismiss**（有 20 条用例）：
-   * 本工程 environment: node、无 jsdom，SSR 只跑 render 不跑 effect ——
-   * 把 shouldAutoDismiss 写在这个 useEffect 里就是零门禁（改坏也没有任何用例会红）。
-   * 这里只剩三件事：建计时器、把最新 summary 喂进去、卸载时拆掉。
-   */
   const autoDismiss = useMemo(
     () =>
       createAutoDismissTimer({
-        // 生产实现的定时器：schedule 返回取消函数（与 upload-refresh 的注入约定一致）
         schedule: (delayMs, run) => {
           const timer = setTimeout(run, delayMs)
           return () => { clearTimeout(timer) }
@@ -89,8 +44,6 @@ export function OpDialogHost(props: OpDialogProps) {
 
   useEffect(() => {
     autoDismiss.arm(lastSummary)
-    // 结果变化（或组件卸载）时先撤掉上一个定时器：否则连做两次操作会 dismiss 两次，
-    // 第二次会把刚出现的新提示条直接关掉
     return () => { autoDismiss.dispose() }
   }, [autoDismiss, lastSummary])
 
@@ -101,14 +54,13 @@ export function OpDialogHost(props: OpDialogProps) {
         <OpResultNotice
           summary={lastSummary}
           onDismiss={dismissSummary}
-          /* 悬停暂停：鼠标停在提示条上时用户正在看，不该被倒计时抢走 */
           onHoverStart={autoDismiss.pause}
           onHoverEnd={autoDismiss.resume}
         />
       )
   }
   return (
-    <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/30">
+    <div className="absolute inset-0 z-30 flex items-center justify-center bg-slate-900/35 backdrop-blur-[2px]">
       <OpDialogCard key={dialog.kind + ':' + dialog.targets.join('|')} dialog={dialog} serial={props.serial} cwd={props.cwd} onRefresh={props.onRefresh} />
     </div>
   )
@@ -119,8 +71,6 @@ function titleKey(dialog: OpDialog): string {
     case 'delete': return 'op.delete.title'
     case 'newFolder': return 'op.newFolder.title'
     case 'rename': return 'op.rename.title'
-    case 'copy': return 'op.copy.title'
-    case 'move': return 'op.move.title'
     default: return 'op.delete.title'
   }
 }
@@ -131,19 +81,13 @@ function OpDialogCard(props: { dialog: OpDialog; serial: string; cwd: string; on
   const remove = useOpStore((state) => state.remove)
   const mkdir = useOpStore((state) => state.mkdir)
   const rename = useOpStore((state) => state.rename)
-  const copy = useOpStore((state) => state.copy)
-  const move = useOpStore((state) => state.move)
-  // busy 从 store 现取（用局部 state 订阅，避免整个对话框重渲染两次）
   const [busy, setBusy] = useState(() => useOpStore.getState().busy)
   useEffect(() => useOpStore.subscribe((next) => { setBusy(next.busy) }), [])
 
   const [name, setName] = useState('')
-  const [dstDir, setDstDir] = useState(props.cwd)
-  useEffect(() => { setDstDir(props.cwd) }, [props.cwd])
 
   const needsName = dialog.kind === 'newFolder' || dialog.kind === 'rename'
-  const needsDir = dialog.kind === 'copy' || dialog.kind === 'move'
-  const canGo = canConfirm({ dialog, busy, lastSummary: null }) && (!needsName || name.trim() !== '') && (!needsDir || dstDir.trim() !== '')
+  const canGo = canConfirm({ dialog, busy, lastSummary: null }) && (!needsName || name.trim() !== '')
 
   const confirm = async (): Promise<void> => {
     if (!canGo) return
@@ -154,18 +98,14 @@ function OpDialogCard(props: { dialog: OpDialog; serial: string; cwd: string; on
     } else if (dialog.kind === 'rename') {
       const from = dialog.targets[0]
       if (from !== undefined) await rename(props.serial, from, name)
-    } else if (dialog.kind === 'copy') {
-      await copy(props.serial, dialog.targets, dstDir)
-    } else if (dialog.kind === 'move') {
-      await move(props.serial, dialog.targets, dstDir)
     }
     props.onRefresh()
   }
 
   return (
-    <div className="w-[440px] max-w-[92vw] rounded-lg border border-neutral-300 bg-neutral-100 p-4 shadow-xl">
+    <div className="w-[420px] max-w-[92vw] rounded-xl border border-[#D8DDE1] bg-white p-5 shadow-[0_24px_64px_-16px_rgba(20,22,24,0.24)]">
       <div className="flex items-center gap-2">
-        <h2 className={'text-sm font-medium ' + (isDestructive(dialog) ? 'text-red-600' : 'text-neutral-900')}>
+        <h2 className={'text-[15px] font-semibold ' + (isDestructive(dialog) ? 'text-red-600' : 'text-[#141618]')}>
           {t(titleKey(dialog))}
         </h2>
         <button
@@ -173,54 +113,45 @@ function OpDialogCard(props: { dialog: OpDialog; serial: string; cwd: string; on
           onClick={close}
           disabled={busy}
           title={t('op.cancel')}
-          className="ml-auto rounded p-0.5 text-neutral-500 hover:bg-neutral-200 hover:text-neutral-900 disabled:opacity-40"
+          className="ml-auto flex h-7 w-7 items-center justify-center rounded-md text-[#7C858E] transition-colors duration-150 hover:bg-[#EFF1F3] hover:text-[#141618] disabled:opacity-40"
         >
-          <X className="h-3.5 w-3.5" aria-hidden="true" />
+          <X className="h-4 w-4" aria-hidden="true" />
         </button>
       </div>
 
       {dialog.kind === 'delete' ? <DeleteFacts facts={dialog.facts} /> : (
-        <div className="mt-3 space-y-2 text-xs text-neutral-700">
+        <div className="mt-3.5 space-y-2.5 text-[13px] text-[#4E565E]">
           {needsName && (
             <label className="block">
-              <span className="text-neutral-600">{t('op.field.name')}</span>
+              <span className="text-xs font-medium text-[#4E565E]">{t('op.field.name')}</span>
               <input
                 autoFocus
                 value={name}
                 spellCheck={false}
                 aria-label={t('op.field.name')}
                 onChange={(event) => { setName(event.target.value) }}
-                onKeyDown={(event) => { if (event.key === 'Enter') void confirm() }}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') void confirm()
+                  if (event.key === 'Escape') close()
+                }}
                 placeholder={dialog.kind === 'newFolder' ? t('op.field.folderPlaceholder') : t('op.field.namePlaceholder')}
-                className="mt-1 w-full rounded border border-neutral-300 bg-white px-2 py-1 text-neutral-900"
+                className="mt-1.5 h-9 w-full rounded-lg border border-[#D8DDE1] bg-white px-3 text-[13px] text-[#141618] outline-none focus:border-[#E8491D]"
               />
             </label>
           )}
-          {needsDir && (
-            <label className="block">
-              <span className="text-neutral-600">{t('op.field.dstPlaceholder')}</span>
-              <input
-                autoFocus
-                value={dstDir}
-                spellCheck={false}
-                aria-label={t('op.field.dstPlaceholder')}
-                onChange={(event) => { setDstDir(event.target.value) }}
-                onKeyDown={(event) => { if (event.key === 'Enter') void confirm() }}
-                className="mt-1 w-full rounded border border-neutral-300 bg-white px-2 py-1 font-mono text-neutral-900"
-              />
-            </label>
+          {dialog.targets.length > 0 && (
+            <p className="text-xs text-[#7C858E]">{tf('files.selected', { count: dialog.targets.length })}</p>
           )}
-          <p className="text-[11px] text-neutral-500">{tf('files.selected', { count: dialog.targets.length })}</p>
         </div>
       )}
 
-      <div className="mt-4 flex items-center justify-end gap-2">
+      <div className="mt-5 flex items-center justify-end gap-2">
         <button
           type="button"
           onClick={close}
           disabled={busy}
           title={t('op.cancel')}
-          className="rounded border border-neutral-300 px-3 py-1 text-xs text-neutral-700 hover:bg-neutral-200 disabled:opacity-40"
+          className="h-8 rounded-lg border border-[#D8DDE1] bg-white px-3.5 text-[13px] font-medium text-[#141618] transition-colors duration-150 hover:bg-[#F7F8F9] disabled:opacity-40"
         >
           {t('op.cancel')}
         </button>
@@ -230,8 +161,8 @@ function OpDialogCard(props: { dialog: OpDialog; serial: string; cwd: string; on
           title={t('op.confirm')}
           onClick={() => { void confirm() }}
           className={
-            'rounded px-3 py-1 text-xs font-medium text-white disabled:opacity-40 ' +
-            (isDestructive(dialog) ? 'bg-red-600 hover:bg-red-500' : 'bg-sky-600 hover:bg-sky-500')
+            'h-8 rounded-lg px-3.5 text-[13px] font-medium text-white transition-colors duration-150 disabled:opacity-40 ' +
+            (isDestructive(dialog) ? 'bg-red-600 hover:bg-red-700' : 'bg-[#141618] hover:bg-[#282C30]')
           }
         >
           {busy ? t('op.busy') : t('op.confirm')}
@@ -243,22 +174,22 @@ function OpDialogCard(props: { dialog: OpDialog; serial: string; cwd: string; on
 
 function DeleteFacts(props: { facts: OpDialog['facts'] }) {
   const facts = props.facts
-  if (facts === undefined) return <p className="mt-3 text-xs text-red-600">{t('op.busy')}</p>
+  if (facts === undefined) return <p className="mt-3 text-[13px] text-red-600">{t('op.busy')}</p>
   return (
-    <div className="mt-3 space-y-2 text-xs text-neutral-700">
-      <p className="font-medium text-neutral-900">{tf('op.delete.count', { count: facts.count })}</p>
+    <div className="mt-3.5 space-y-2.5 text-[13px] text-[#556070]">
+      <p className="font-medium text-[#14181F]">{tf('op.delete.count', { count: facts.count })}</p>
       {facts.hasNonEmptyDir && (
-        <p className="flex items-start gap-1 rounded bg-amber-50 px-2 py-1 text-amber-700">
-          <Warn className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
+        <p className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs leading-relaxed text-amber-800">
+          <Warn className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           <span>{t('op.delete.nonEmpty')}</span>
         </p>
       )}
       {facts.blocked.length > 0 && (
-        <p className="rounded bg-neutral-50 px-2 py-1 text-[11px] text-neutral-600">
+        <p className="rounded-lg bg-[#F8FAFC] px-3 py-2 text-xs text-[#556070]">
           {tf('op.delete.blocked', { count: facts.blocked.length })}
         </p>
       )}
-      <p className="text-red-700">{t('op.delete.irreversible')}</p>
+      <p className="text-xs text-red-700">{t('op.delete.irreversible')}</p>
     </div>
   )
 }
@@ -266,9 +197,7 @@ function DeleteFacts(props: { facts: OpDialog['facts'] }) {
 function OpResultNotice(props: {
   summary: OpSummary
   onDismiss: () => void
-  /** 鼠标进入：暂停自动消失倒计时（判断在 @shared/notice-auto-dismiss）。 */
   onHoverStart?: () => void
-  /** 鼠标离开：重新给满 2 秒。 */
   onHoverEnd?: () => void
 }) {
   const { summary, onDismiss } = props
@@ -278,7 +207,7 @@ function OpResultNotice(props: {
       onMouseEnter={props.onHoverStart}
       onMouseLeave={props.onHoverEnd}
       className={
-        'absolute bottom-3 left-1/2 z-20 w-[460px] max-w-[92vw] -translate-x-1/2 rounded-lg border px-3 py-2 text-xs shadow-lg ' +
+        'absolute bottom-4 left-1/2 z-20 w-[440px] max-w-[92vw] -translate-x-1/2 rounded-xl border px-3.5 py-2.5 text-xs shadow-[0_12px_32px_-6px_rgba(15,23,42,0.16)] ' +
         (allOk ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-red-200 bg-red-50 text-red-700')
       }
       data-testid="op-result"
@@ -288,22 +217,17 @@ function OpResultNotice(props: {
           {allOk ? tf('op.result.allOk', { ok: summary.ok }) : tf('op.result.title', { ok: summary.ok, failed: summary.failed })}
         </span>
         <button type="button" onClick={onDismiss} title={t('op.result.dismiss')} className="shrink-0">
-          <X className="h-3 w-3" aria-hidden="true" />
+          <X className="h-3.5 w-3.5" aria-hidden="true" />
         </button>
       </div>
       {!allOk && (
-        <ul className="mt-1 max-h-28 space-y-0.5 overflow-auto text-[11px]">
+        <ul className="mt-1.5 max-h-28 space-y-0.5 overflow-auto text-xs">
           {summary.failures.map((item, index) => (
             <li key={item.name + '-' + index} className="truncate" title={errorText(item.code ?? 'E_UNKNOWN')}>
               {item.name === '' ? errorText(item.code ?? 'E_UNKNOWN') : item.name + ' · ' + errorText(item.code ?? 'E_UNKNOWN')}
-              {/*
-                【审查 I5】部分完成时把「已删 N / 剩余 M」显示出来。
-                只说「操作只完成了一部分」等于没说 —— 用户既不知道现场长什么样，
-                也不知道重试会撞上什么。这两个数字是唯一能让他做决定的依据。
-              */}
               {item.removed !== undefined && item.remaining !== undefined && (
                 <span className="ml-1 text-amber-700">
-                  （{tf('op.result.partial', { removed: item.removed, remaining: item.remaining })}）
+                  {'(' + tf('op.result.partial', { removed: item.removed, remaining: item.remaining }) + ')'}
                 </span>
               )}
             </li>

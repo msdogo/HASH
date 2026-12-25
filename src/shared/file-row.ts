@@ -14,7 +14,7 @@
  */
 
 /** 行与列共用的基础排版（不含任何状态色）。 */
-export const ROW_BASE_CLASS = 'flex cursor-default select-none items-center gap-2 px-3 text-sm'
+export const ROW_BASE_CLASS = 'group flex cursor-default select-none items-center gap-3 rounded-md px-3 text-[13px] transition-colors duration-150'
 
 /**
  * 焦点相关的 class。
@@ -30,10 +30,10 @@ export const ROW_FOCUS_CLASS =
   'outline-none focus-visible:ring-1 focus-visible:ring-sky-500 focus-visible:ring-inset'
 
 /** 选中态（多选/当前行）。 */
-export const ROW_ACTIVE_CLASS = 'bg-neutral-200 text-neutral-900'
+export const ROW_ACTIVE_CLASS = 'bg-[#FFF4F0] text-[#141618]'
 
 /** 未选中态（含 hover）。 */
-export const ROW_IDLE_CLASS = 'text-neutral-700 hover:bg-neutral-200/50'
+export const ROW_IDLE_CLASS = 'text-[#4E565E] hover:bg-[#F5F6F7]'
 
 /**
  * 一行的完整 class。
@@ -42,9 +42,12 @@ export const ROW_IDLE_CLASS = 'text-neutral-700 hover:bg-neutral-200/50'
  * 而多选场景正是用户最容易用键盘确认当前行的地方。
  */
 /** 拖到这一行上方、且这一行是可放入的文件夹。 */
-export const ROW_DROP_CLASS = 'bg-sky-100 text-neutral-900'
+export const ROW_DROP_CLASS = 'bg-[#FFE8DF] text-[#141618]'
 
-export function rowClassName(active: boolean, dropHover = false): string {
+/** 剪切待移动中的条目（源目录内半透明提示）。 */
+export const ROW_CUT_CLASS = 'opacity-50'
+
+export function rowClassName(active: boolean, dropHover = false, dimmed = false): string {
   const tone = dropHover ? ROW_DROP_CLASS : (active ? ROW_ACTIVE_CLASS : ROW_IDLE_CLASS)
-  return ROW_BASE_CLASS + ' ' + ROW_FOCUS_CLASS + ' ' + tone
+  return ROW_BASE_CLASS + ' ' + ROW_FOCUS_CLASS + ' ' + tone + (dimmed ? ' ' + ROW_CUT_CLASS : '')
 }

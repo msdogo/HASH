@@ -81,6 +81,7 @@ function harness(answer: LocalFileStat = { exists: false }): Harness {
     closeWindowOf: () => undefined,
     openSettings: () => undefined,
     emitInstallProgress: () => undefined,
+    emitSettings: () => undefined,
     // 本文件不测投屏/按键：空壳只为满足 HandlerDeps（见 tests/mirror-*.test.ts）
     ...stubMirrorDeps(),
     drag: fakeDrag(),
@@ -169,6 +170,7 @@ describe('R10 local:file-stat 的 IPC 层', () => {
     closeWindowOf: () => undefined,
     openSettings: () => undefined,
     emitInstallProgress: () => undefined,
+    emitSettings: () => undefined,
     // 本文件不测投屏/按键：空壳只为满足 HandlerDeps（见 tests/mirror-*.test.ts）
     ...stubMirrorDeps(),
       drag: fakeDrag(),

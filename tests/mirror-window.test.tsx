@@ -3,7 +3,7 @@ import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { MirrorWindow, serialFromHash } from '../src/components/MirrorWindow'
 import { MirrorSidebar } from '../src/components/MirrorSidebar'
-import { SIDEBAR_KEYS } from '../src/shared/device-key'
+import { DEVICE_POWER_ACTIONS, SIDEBAR_KEYS } from '../src/shared/device-key'
 import { t } from '../src/shared/i18n'
 
 /**
@@ -34,26 +34,40 @@ describe('serialFromHash', () => {
 })
 
 describe('MirrorSidebar', () => {
-  it('六个按键全部渲染，且都有中文 title（图标按钮必须有可读名）', () => {
+  it('按键与关机、重启全部渲染，且都有中文 title（图标按钮必须有可读名）', () => {
     const html = renderToStaticMarkup(React.createElement(MirrorSidebar, { onPress: () => undefined }))
     for (const key of SIDEBAR_KEYS) {
-      const label = t('mirror.key.' + (key === 'volumeUp' ? 'volumeUp' : key))
+      const label = t('mirror.key.' + key)
       expect(html, key).toContain('title="' + label + '"')
     }
+    for (const action of DEVICE_POWER_ACTIONS) {
+      const label = t(action === 'shutdown' ? 'mirror.power.shutdown' : 'mirror.power.reboot')
+      expect(html, action).toContain('title="' + label + '"')
+    }
+    // 电源键是开口圆加一竖（lucide Power 的竖线），不再是一个闭合空心圆
+    expect(html).toContain('M12 2v10')
   })
 
   it('disabled 时按钮带 disabled 属性（离线设备不是点了没反应）', () => {
     const html = renderToStaticMarkup(
       React.createElement(MirrorSidebar, { onPress: () => undefined, disabled: true }),
     )
-    expect((html.match(/disabled=""/g) ?? []).length).toBe(6)
+    // 六个按键 + 关机 + 重启
+    expect((html.match(/disabled=""/g) ?? []).length).toBe(8)
   })
 
   it('busyKey 生效时全部按钮禁用（防止连点打爆 adb）', () => {
     const html = renderToStaticMarkup(
       React.createElement(MirrorSidebar, { onPress: () => undefined, busyKey: 'home' }),
     )
-    expect((html.match(/disabled=""/g) ?? []).length).toBe(6)
+    expect((html.match(/disabled=""/g) ?? []).length).toBe(8)
+  })
+
+  it('关机进行中时按键与重启也禁用', () => {
+    const html = renderToStaticMarkup(
+      React.createElement(MirrorSidebar, { onPress: () => undefined, powerBusy: 'shutdown' }),
+    )
+    expect((html.match(/disabled=""/g) ?? []).length).toBe(8)
   })
 })
 
@@ -75,8 +89,11 @@ describe('MirrorWindow', () => {
     )
     expect(html).toContain(t('mirror.opening'))
     expect(html).toContain('ABC123')
-    // 侧边栏的六个键必须在
-    expect((html.match(/aria-label="/g) ?? []).length).toBeGreaterThanOrEqual(6)
+    // 侧边栏的按键、关机、重启都必须在
+    expect(html).toContain(t('mirror.key.power'))
+    expect(html).toContain(t('mirror.power.shutdown'))
+    expect(html).toContain(t('mirror.power.reboot'))
+    expect((html.match(/aria-label="/g) ?? []).length).toBeGreaterThanOrEqual(8)
   })
 
   it('顶栏显示设备**型号**，不显示完整序列号', async () => {
@@ -126,15 +143,14 @@ describe('MirrorWindow', () => {
   })
 
   it('顶栏与侧栏用浅色主题，与主应用一致（不再是深色条）', () => {
-    // 深色是投屏窗口最初的写法。用户要求与主应用统一 ——
-    // 主应用顶栏是浅底 + neutral-300 分隔线，设备栏是 #F0F2F5。
+    // 顶栏与侧栏使用与主应用一致的钛银机能表面（#E9ECEE）与细分隔线（#D8DDE1）。
     const html = renderToStaticMarkup(
       React.createElement(MirrorWindowWithProps, { initial: { serial: 'ABC123' } }),
     )
     expect(html).not.toContain('bg-neutral-800')
-    expect(html).toContain('border-neutral-300')
+    expect(html).toContain('border-[#D8DDE1]')
     // 侧栏底色与主应用设备栏同一个值
-    expect(html).toContain('#F0F2F5')
+    expect(html).toContain('#E9ECEE')
   })
 
   it('画面区仍是深色（视频画布，通留白不能是白底）', () => {
@@ -159,8 +175,8 @@ describe('MirrorWindow', () => {
     )
     const sidebar = /<nav[^>]*>([\s\S]*?)<\/nav>/.exec(html)?.[1] ?? ''
     expect(sidebar).not.toBe('')
-    // 6 个按键 + 顶部「切换横竖屏」按钮（没有 serial 时它同样禁用）
-    expect((sidebar.match(/disabled=""/g) ?? []).length).toBe(7)
+    // 6 个按键 + 关机 + 重启 + 顶部「切换横竖屏」（没有 serial 时同样禁用）
+    expect((sidebar.match(/disabled=""/g) ?? []).length).toBe(9)
   })
 
   it('顶栏有「重置窗口大小」按钮（拉乱窗口后能一键恢复）', () => {

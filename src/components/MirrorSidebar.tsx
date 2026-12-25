@@ -1,37 +1,21 @@
-import { SIDEBAR_KEYS, type DeviceKey } from '@shared/device-key'
+import { DEVICE_POWER_ACTIONS, SIDEBAR_KEYS, type DeviceKey, type DevicePowerAction } from '@shared/device-key'
 import { t } from '@shared/i18n'
-import { ArrowLeft, Circle, Home, Layers, RotateCw, Volume1, Volume2 } from 'lucide-react'
+import { ArrowLeft, Home, Layers, Power, PowerOff, RefreshCw, RotateCw, Volume1, Volume2 } from 'lucide-react'
 
-/**
- * 投屏窗口左侧的竖排按键栏（六个键）。
- *
- * ===== 为什么这些键不放在主窗口 =====
- * 投屏是一场「对着手机画面」的操作：按返回键时用户的眼睛在画面上，
- * 手却要移到另一个窗口去点 —— 这个来回会让「用投屏调设备」变得比直接拿手机还慢。
- * 按键与画面在同一个窗口里，才是投屏真正省事的地方。
- *
- * ===== 为什么正好六个 =====
- * 用户裁决的是「返回 / 主页 / 后台」这三个必需的导航键，加上音量与电源
- * （调试时经常需要亮屏/熄屏、调音量）。少一个就会有「还是得拿手机」的动作，
- * 多一个（比如菜单键）则几乎没人用，反而稀释了常用键的可点面积。
- */
-
-/** 键 → 图标。顺序无关（顺序由 SIDEBAR_KEYS 决定）。 */
 const ICONS: Record<DeviceKey, typeof ArrowLeft> = {
   back: ArrowLeft,
   home: Home,
   recents: Layers,
   volumeDown: Volume1,
   volumeUp: Volume2,
-  power: Circle,
+  power: Power,
 }
 
-/**
- * 键 → i18n 文案键。
- *
- * 用表而不是模板字符串拼：拼出来的键名（'mirror.key.' + key）在
- * 新增按键时不会漏登记，而表会在 typescript 层报「少一个键」。
- */
+const POWER_ICONS: Record<DevicePowerAction, typeof Power> = {
+  shutdown: PowerOff,
+  reboot: RefreshCw,
+}
+
 const LABELS: Record<DeviceKey, string> = {
   back: 'mirror.key.back',
   home: 'mirror.key.home',
@@ -41,84 +25,100 @@ const LABELS: Record<DeviceKey, string> = {
   power: 'mirror.key.power',
 }
 
+const POWER_LABELS: Record<DevicePowerAction, string> = {
+  shutdown: 'mirror.power.shutdown',
+  reboot: 'mirror.power.reboot',
+}
+
 export interface MirrorSidebarProps {
-  /** 按下某个键（父级负责调 window.api.device.pressKey）。 */
   onPress: (key: DeviceKey) => void
-  /** 正在发送中的键（防连点；同一时刻只允许一个在飞）。 */
+  onPower?: (action: DevicePowerAction) => void
   busyKey?: DeviceKey | null
-  /** 设备是否可用（离线时全部禁用，而不是让用户点了没反应）。 */
+  powerBusy?: DevicePowerAction | null
   disabled?: boolean
-  /**
-   * 切换设备横竖屏。
-   *
-   * 可选：不传就不渲染这个按钮 —— 有测试直接把 MirrorSidebar 当纯按键栏渲染
-   * （数 disabled 个数），那些用例不该被一个与按键无关的按钮影响。
-   */
   onRotate?: () => void
-  /** 正在切换中（防连点：转屏命令本身要几百毫秒才生效）。 */
   rotating?: boolean
 }
 
+function buttonClass(locked: boolean, active: boolean, danger = false): string {
+  return (
+    'flex h-9 w-9 items-center justify-center rounded-lg transition-colors duration-150 ' +
+    (locked
+      ? 'cursor-not-allowed text-[#A4ADB5]'
+      : active
+        ? 'bg-white text-[#141618] shadow-[0_1px_2px_rgba(20,22,24,0.08)]'
+        : danger
+          ? 'text-[#4E565E] hover:bg-red-50 hover:text-red-600 active:bg-red-100'
+          : 'text-[#4E565E] hover:bg-[#DFE4E7] hover:text-[#141618] active:bg-[#D5DBDF]')
+  )
+}
+
 export function MirrorSidebar(props: MirrorSidebarProps) {
+  const keysLocked = props.disabled === true || props.busyKey != null || props.powerBusy != null
+  const navKeys = SIDEBAR_KEYS.filter((key) => key !== 'power')
+  const PowerIcon = ICONS.power
   return (
     <nav
       aria-label={t('mirror.open')}
-      /*
-       * 颜色与主应用的设备栏一致（浅底 #F0F2F5 + neutral-300 分隔线）。
-       * 边框在**左**侧：这块按键栏在画面右边，分隔线要贴着画面那一侧。
-       */
-      className="flex w-14 shrink-0 flex-col items-center gap-1 border-l border-neutral-300 bg-[#F0F2F5] py-2"
+      className="flex min-h-0 w-14 shrink-0 flex-col items-center gap-1 overflow-y-auto border-l border-[#D8DDE1] bg-[#E9ECEE] py-2.5"
     >
-      {/*
-        * 横竖屏切换。放在六个按键**上方**，并用一条分隔线与按键列隔开：
-        *
-        * 它改的是「设备与窗口的形状」，不向设备发按键事件 —— 混在按键列里
-        * 会让人以为它也是一个键（按下去却「什么都没发生，只是屏幕转了」）。
-        */}
       {props.onRotate !== undefined && (
         <>
           <button
             type="button"
             title={t('mirror.rotate')}
             aria-label={t('mirror.rotate')}
-            disabled={props.disabled === true || props.rotating === true}
+            disabled={props.disabled === true || props.rotating === true || props.powerBusy != null}
             onClick={() => { props.onRotate?.() }}
-            className={
-              'flex h-10 w-10 items-center justify-center rounded-md transition-colors ' +
-              (props.disabled === true
-                ? 'cursor-not-allowed text-neutral-400'
-                : props.rotating === true
-                  ? 'bg-neutral-300 text-neutral-900'
-                  : 'text-neutral-600 hover:bg-neutral-200 hover:text-neutral-900 active:bg-neutral-300')
-            }
+            className={buttonClass(props.disabled === true, props.rotating === true)}
           >
             <RotateCw className="h-4 w-4" aria-hidden="true" />
           </button>
-          <span className="my-1 h-px w-8 shrink-0 bg-neutral-300" aria-hidden="true" />
+          <span className="my-1 h-px w-6 shrink-0 bg-[#D0D6DB]" aria-hidden="true" />
         </>
       )}
-      {SIDEBAR_KEYS.map((key) => {
+      {navKeys.map((key) => {
         const Icon = ICONS[key]
         const label = t(LABELS[key])
-        const busy = props.busyKey === key
         return (
           <button
             key={key}
             type="button"
             title={label}
             aria-label={label}
-            disabled={props.disabled === true || (props.busyKey !== undefined && props.busyKey !== null)}
+            disabled={keysLocked}
             onClick={() => { props.onPress(key) }}
-            className={
-              'flex h-10 w-10 items-center justify-center rounded-md transition-colors ' +
-              (props.disabled === true
-                ? 'cursor-not-allowed text-neutral-400'
-                : busy
-                  ? 'bg-neutral-300 text-neutral-900'
-                  : 'text-neutral-600 hover:bg-neutral-200 hover:text-neutral-900 active:bg-neutral-300')
-            }
+            className={buttonClass(props.disabled === true, props.busyKey === key)}
           >
             <Icon className="h-4 w-4" aria-hidden="true" />
+          </button>
+        )
+      })}
+      <span className="my-1 h-px w-6 shrink-0 bg-[#D5DCE6]" aria-hidden="true" />
+      <button
+        type="button"
+        title={t(LABELS.power)}
+        aria-label={t(LABELS.power)}
+        disabled={keysLocked}
+        onClick={() => { props.onPress('power') }}
+        className={buttonClass(props.disabled === true, props.busyKey === 'power')}
+      >
+        <PowerIcon className="h-4 w-4" strokeWidth={2.1} aria-hidden="true" />
+      </button>
+      {DEVICE_POWER_ACTIONS.map((action) => {
+        const Icon = POWER_ICONS[action]
+        const label = t(POWER_LABELS[action])
+        return (
+          <button
+            key={action}
+            type="button"
+            title={label}
+            aria-label={label}
+            disabled={keysLocked}
+            onClick={() => { props.onPower?.(action) }}
+            className={buttonClass(props.disabled === true, props.powerBusy === action, true)}
+          >
+            <Icon className="h-4 w-4" strokeWidth={2.1} aria-hidden="true" />
           </button>
         )
       })}

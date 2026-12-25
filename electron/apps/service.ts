@@ -1,5 +1,4 @@
 import { statSync } from 'node:fs'
-import { mkdir } from 'node:fs/promises'
 import path from 'node:path'
 import type { DeviceSession } from '../../src/shared/types'
 import {
@@ -43,15 +42,17 @@ import { resolveLocalPath } from '../fs/local'
 /**
  * 应用管理服务（P1 第二批）。
  *
- * ===== 为什么拉 APK 不走传输队列 =====
- * APK 的源路径在 /data/app/~~xxx==/base.apk，而传输队列的路径闸门
+ * ===== 拉 APK 为什么走传输队列 =====
+ * APK 的源路径在 /data/app/~~xxx==/base.apk，而传输队列的普通入队路径闸门
  * （src/shared/path-guard.ts 的 PROTECTED_REMOTE_SUBTREES）**拒绝 /data 整棵子树** ——
  * 那是为「渲染层传来的任意路径」设的安全边界，不能为了这个功能去放宽它。
  *
- * 所以这里直接在主进程发 adb pull。这**不降低**安全性，反而更高：
- *   - 源路径不是用户输入，而是 pm path 的输出（已经过 isSafePackageName 的包名推出）；
+ * 这里仍然由主进程解析包名并拿到 pm path 的输出，但不再直接发 adb pull，
+ * 而是通过 TransferService.enqueueApkPull（仅主进程可信入口）交给传输队列：
+ *   - 渲染层只能给包名，不能指定任意远程路径；
  *   - 目标目录由调用方给（设置里的下载目录），并且过 resolveLocalPath + stat 校验；
- *   - 渲染层无法指定任意远程路径 —— 它只能给一个包名。
+ *   - 可信入口只放行 /data/app/ 下的 APK 源，普通 enqueue 的闸门保持不变；
+ *   - 进度、取消、失败重试与并发控制全部复用传输队列。
  */
 
 /** 应用管理依赖（全部注入，测试可用假 client）。 */
@@ -61,6 +62,8 @@ export interface AppsServiceDeps {
   adbPath: () => string
   /** 默认落地目录（设置里的默认下载路径）。 */
   defaultDstDir: () => string
+  /** 把 pm path 解析出的可信 APK 交给传输队列（仅主进程使用）。 */
+  enqueueApkPull: (input: { serial: string; src: string; dst: string }) => Promise<{ id: string }> | { id: string }
   /** 时钟注入（临时 apk 名用；测试可固定）。 */
   now?: () => number
 }
@@ -79,8 +82,10 @@ function precheck(session: DeviceSession | undefined): string | undefined {
 /** 拉取一个 APK 的结果。 */
 export interface PullApkResult {
   packageName: string
-  /** 落到本地的文件（split APK 会有多个）。 */
+  /** 预期的本地落点（split APK 会有多个）。 */
   files: string[]
+  /** 对应的传输队列任务 id（进度见传输队列）。 */
+  taskIds: string[]
 }
 
 export class AppsService {
@@ -117,9 +122,10 @@ export class AppsService {
   }
 
   /**
-   * 拉取 APK 到本地。
+   * 拉取 APK 到本地（入传输队列，进度见底栏）。
    *
-   * split APK 会全部拉下来（一个 app 可能是 base + 若干 split，只拉 base 装不回去）。
+   * split APK 会全部入队（一个 app 可能是 base + 若干 split，只拉 base 装不回去）。
+   * 返回时任务只是入队，文件在队列完成后才会原子落盘。
    */
   async pullApk(serial: string, packageName: string, dstDir: string): Promise<PullApkResult> {
     const safe = this.readyPackage(packageName)
@@ -132,20 +138,19 @@ export class AppsService {
     const apks = parsePmPath(paths.stdout)
     if (apks.length === 0) throw new Error(E_NOT_FOUND)
 
-    await mkdir(target, { recursive: true })
+    const stamp = this.now()
     const files: string[] = []
-    for (const remote of apks) {
-      const local = path.join(target, safe + '-v' + Date.now() + '-' + path.basename(remote))
-      /*
-       * adb pull 的源是设备侧路径，必须经 shellQuote？不是 —— 这里走的是 adb 自己的
-       * pull 参数（不是 shell 解释），路径作为独立 argv 元素传给 adb，
-       * 所以不需要 shell 转义，也不会被 shell 解析。
-       */
-      const pulled = await client.run(['pull', remote, local], { adbPath: adb, timeoutMs: 300_000 })
-      if (pulled.code !== 0) throw new Error(classifyAppFailure(pulled.stderr, pulled.code))
+    const taskIds: string[] = []
+    for (let index = 0; index < apks.length; index++) {
+      const remote = apks[index]
+      if (remote === undefined) continue
+      const baseName = path.basename(remote)
+      const local = path.join(target, safe + '-v' + stamp + '-' + index + '-' + baseName)
+      const task = await this.deps.enqueueApkPull({ serial, src: remote, dst: local })
       files.push(local)
+      taskIds.push(task.id)
     }
-    return { packageName: safe, files }
+    return { packageName: safe, files, taskIds }
   }
 
   /**

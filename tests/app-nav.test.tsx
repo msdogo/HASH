@@ -120,17 +120,14 @@ describe('App 的 page 状态真的决定渲染哪一页', () => {
  * 「左栏底部没有那个按钮」用 HTML 判断才是真的没画出来；
  * 「页签撑满顶栏」只能通过它的 class 看 —— 而 class 就在 HTML 里，所以能测。
  */
-describe('左栏不再有「全部设备」按钮（顶栏页签已是入口）', () => {
-  it('渲染结果里没有那个左栏按钮', () => {
+describe('左栏承载「全部设备」唯一入口（顶栏不再重复堆叠页签）', () => {
+  it('全部设备入口在左栏顶部，且顶栏不重复出现', () => {
     const html = appHtml('files')
-    /*
-     * 判据是 **<aside> 之内**不出现「全部设备」。
-     * 顶栏那个页签文案一模一样，直接断言整页 not.toContain 会永远为假 ——
-     * 这正是本项目反复遇到的「断言命中了别处文字」。
-     */
     const aside = html.slice(html.indexOf('<aside'), html.indexOf('</aside>'))
+    const header = html.slice(html.indexOf('<header'), html.indexOf('</header>'))
     expect(aside.length).toBeGreaterThan(0)
-    expect(aside).not.toContain(t('nav.overview'))
+    expect(aside).toContain(t('nav.overview'))
+    expect(header).not.toContain(t('nav.overview'))
   })
 
   it('底部统计仍然保留（它是状态，不是入口）', () => {
@@ -140,7 +137,7 @@ describe('左栏不再有「全部设备」按钮（顶栏页签已是入口）'
   })
 })
 
-describe('顶栏：应用图标与撑满高度的页签', () => {
+describe('顶栏：极简标题栏（应用图标 + 设置入口 + 窗口按钮）', () => {
   it('左上角渲染了应用图标', () => {
     const html = appHtml('files')
     const h1 = html.slice(html.indexOf('<h1'), html.indexOf('</h1>'))
@@ -149,16 +146,15 @@ describe('顶栏：应用图标与撑满高度的页签', () => {
     expect(h1).toContain('alt=""')
   })
 
-  it('页签用 items-stretch 且不再是圆角小胶囊（否则撑满后是方块套圆角）', () => {
+  it('顶栏保持清爽，不塞入主导航 nav 与窗口按钮抢空间', () => {
     const html = appHtml('files')
-    const nav = html.slice(html.indexOf('<nav'), html.indexOf('</nav>'))
-    expect(nav).toContain('items-stretch')
-    expect(nav).not.toContain('rounded')
+    const header = html.slice(html.indexOf('<header'), html.indexOf('</header>'))
+    expect(header).toContain('items-stretch')
+    expect(header).not.toContain('<nav')
   })
 
-  it('页签与设置按钮同高：两者都不再写死 py-0.5 的小内边距', () => {
+  it('设置按钮撑满顶栏高度：不再写死 py-0.5 的小内边距', () => {
     const html = appHtml('files')
-    // 设置按钮在 nav 之外
     const header = html.slice(html.indexOf('<header'), html.indexOf('</header>'))
     expect(header).not.toContain('py-0.5')
   })

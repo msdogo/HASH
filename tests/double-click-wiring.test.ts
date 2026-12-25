@@ -3,6 +3,9 @@ import type { DshApi } from '../src/shared/api-contract'
 import type { LocalFileStat } from '../src/shared/file-ops'
 import type { FileEntry, IpcResult } from '../src/shared/types'
 import { makeSingleFileDownload, decideDoubleClick, openFile } from '../src/shared/double-click'
+import { makeDownloadHandler } from '../src/shared/download-flow'
+import { downloadDirForDownload, type SettingsData } from '../src/shared/settings'
+import { DEFAULT_MIRROR_WINDOW_SCALE } from '../src/shared/mirror'
 import { t } from '../src/shared/i18n'
 
 /*
@@ -215,5 +218,171 @@ describe('R10 端到端：目录双击不下载', () => {
     const result = await doubleClickOnce({ entry: entry({ name: 'DCIM', isDir: true, size: 0 }) })
     expect(result.storeEnqueues).toBe(0)
     expect(decideDoubleClick({ isDir: true, size: 0 }, null)).toBe('enter')
+  })
+})
+
+describe('跨窗口改默认下载路径后，主窗口立刻切到新目录（不落旧目录、不误判已下载）', () => {
+  function snapshot(downloadDir: string): SettingsData {
+    return {
+      downloadDir,
+      defaultDownloadDir: 'C:/OldDownloads',
+      appVersion: '9.9.9-fixture',
+      adb: { state: 'ok', source: 'bundled', path: 'C:/adb.exe', version: '1.0.41' },
+      scrcpyArgs: '',
+      defaultScrcpyArgs: '',
+      clipboardCtrlShortcuts: true,
+      windowScale: DEFAULT_MIRROR_WINDOW_SCALE,
+    }
+  }
+
+  it('设置窗口改完路径并广播后，普通下载与双击预检都只看新目录，旧目录已有同名文件不再误报已下载', async () => {
+    fake.restore()
+    const listeners = new Set<(data: SettingsData) => void>()
+    const enqueue = vi.fn(async (input: { serial: string; direction: string; src: string; dstDir: string }) => ({
+      ok: true,
+      data: {
+        id: 'task-1',
+        serial: input.serial,
+        direction: input.direction,
+        src: input.src,
+        dst: input.dstDir + '/' + input.src.split('/').pop(),
+        totalBytes: 100,
+        doneBytes: 0,
+        status: 'queued',
+        attempt: 0,
+        createdAt: 0,
+      },
+    }))
+    // 模拟真实磁盘：a.jpg 已经下载到旧目录 C:/OldDownloads，但新目录 D:/NewDownloads 里没有它
+    const fileStat = vi.fn(async (input: { dir: string; name: string }): Promise<IpcResult<LocalFileStat>> => {
+      if (input.dir === 'C:/OldDownloads' && input.name === 'a.jpg') {
+        return { ok: true, data: { exists: true, size: 100 } }
+      }
+      return { ok: true, data: { exists: false } }
+    })
+    const get = vi.fn(async (): Promise<IpcResult<SettingsData>> => ({
+      ok: true,
+      data: snapshot('C:/OldDownloads'),
+    }))
+    const onChanged = vi.fn((cb: (data: SettingsData) => void) => {
+      listeners.add(cb)
+      return () => { listeners.delete(cb) }
+    })
+    const api = {
+      transfer: { enqueue },
+      local: { fileStat },
+      settings: { get, onChanged },
+    } as unknown as DshApi
+    const holder = globalThis as unknown as { window?: { api: DshApi } }
+    const previous = holder.window
+    holder.window = { api }
+    fake = { enqueue, fileStat, restore: () => { holder.window = previous } }
+
+    const { useSettingsStore, subscribeSettingsChanges } = await import('../src/store/settingsStore')
+    const { useOpStore } = await import('../src/store/opStore')
+    useSettingsStore.setState({ data: null, loading: false, error: null })
+    useOpStore.setState({ dialog: null, busy: false, lastSummary: null })
+
+    const unsubscribe = subscribeSettingsChanges()
+    try {
+      // 等待首屏 load() 拿到旧目录
+      await vi.waitFor(() => {
+        expect(useSettingsStore.getState().data?.downloadDir).toBe('C:/OldDownloads')
+      })
+
+      // 模拟用户在独立设置窗口把默认下载目录改成 D:/NewDownloads → 主进程广播 settings:changed
+      for (const listener of listeners) listener(snapshot('D:/NewDownloads'))
+      expect(useSettingsStore.getState().data?.downloadDir).toBe('D:/NewDownloads')
+
+      const notices: Array<string | null> = []
+      const notify = (text: string | null) => { notices.push(text) }
+      const download = useOpStore.getState().download
+
+      // 1) 双击 a.jpg（旧目录里已有同名同大小文件）：预检必须查 D:/NewDownloads，绝不误报已存在，且下载到 D:/NewDownloads
+      const outcome = await openFile(
+        {
+          serial: 'SERIAL1',
+          cwd: '/sdcard/DCIM',
+          localDir: () => downloadDirForDownload(useSettingsStore.getState().data),
+          precheck: (input) => window.api.local.fileStat(input),
+          downloadOne: makeSingleFileDownload({
+            serial: 'SERIAL1',
+            run: download,
+            localDir: () => downloadDirForDownload(useSettingsStore.getState().data),
+            notify,
+          }),
+          notify,
+        },
+        entry({ name: 'a.jpg', size: 100 }),
+      )
+
+      expect(outcome).toEqual({ kind: 'queued', code: null })
+      expect(fileStat).toHaveBeenCalledWith({ dir: 'D:/NewDownloads', name: 'a.jpg' })
+      expect(notices).not.toContain(t('transfer.existsSkipped'))
+      expect(enqueue).toHaveBeenCalledWith({
+        serial: 'SERIAL1',
+        direction: 'pull',
+        src: '/sdcard/DCIM/a.jpg',
+        dstDir: 'D:/NewDownloads',
+      })
+
+      // 2) 工具条普通下载：同样落到 D:/NewDownloads
+      const runNormalDownload = makeDownloadHandler({
+        serial: 'SERIAL1',
+        run: download,
+        selectedTargets: () => ['/sdcard/DCIM/b.jpg'],
+        localDir: () => downloadDirForDownload(useSettingsStore.getState().data),
+        notify,
+      })
+      await runNormalDownload()
+      expect(enqueue).toHaveBeenLastCalledWith({
+        serial: 'SERIAL1',
+        direction: 'pull',
+        src: '/sdcard/DCIM/b.jpg',
+        dstDir: 'D:/NewDownloads',
+      })
+    } finally {
+      unsubscribe()
+    }
+  })
+
+  it('首屏 get 晚于 onChanged 推送返回时，绝不用旧快照覆盖新目录', async () => {
+    fake.restore()
+    const listeners = new Set<(data: SettingsData) => void>()
+    let resolveGet: (value: IpcResult<SettingsData>) => void = () => undefined
+    const get = vi.fn(() => new Promise<IpcResult<SettingsData>>((resolve) => { resolveGet = resolve }))
+    const onChanged = vi.fn((cb: (data: SettingsData) => void) => {
+      listeners.add(cb)
+      return () => { listeners.delete(cb) }
+    })
+    const api = {
+      transfer: { enqueue: vi.fn() },
+      local: { fileStat: vi.fn() },
+      settings: { get, onChanged },
+    } as unknown as DshApi
+    const holder = globalThis as unknown as { window?: { api: DshApi } }
+    const previous = holder.window
+    holder.window = { api }
+    fake = { enqueue: vi.fn(), fileStat: vi.fn(), restore: () => { holder.window = previous } }
+
+    const { useSettingsStore, subscribeSettingsChanges } = await import('../src/store/settingsStore')
+    useSettingsStore.setState({ data: null, loading: false, error: null })
+
+    const unsubscribe = subscribeSettingsChanges()
+    try {
+      // 首屏 get 还在途，另一个窗口已经改完并广播了新目录
+      for (const listener of listeners) listener(snapshot('D:/NewDownloads'))
+      expect(useSettingsStore.getState().data?.downloadDir).toBe('D:/NewDownloads')
+
+      // 随后晚到的首屏 get 带着旧目录返回
+      resolveGet({ ok: true, data: snapshot('C:/OldDownloads') })
+      await vi.waitFor(() => {
+        expect(useSettingsStore.getState().loading).toBe(false)
+      })
+      // 必须保持新目录，不被旧快照回退
+      expect(useSettingsStore.getState().data?.downloadDir).toBe('D:/NewDownloads')
+    } finally {
+      unsubscribe()
+    }
   })
 })

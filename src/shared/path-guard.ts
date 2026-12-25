@@ -452,6 +452,20 @@ export function isRemoteInside(parent: string, child: string): boolean {
   return c.startsWith(p + '/')
 }
 
+/**
+ * 目标目录里「同名冲突」时的第 n 个候选名字（Windows 资源管理器风格）。
+ *
+ * index 0 = 原名；1 →「stem (1).ext」或「name (1)」。
+ * 只生成字符串，是否存在由调用方 stat。
+ */
+export function numberedSiblingName(baseName: string, index: number): string {
+  if (index <= 0) return baseName
+  const suffix = ` (${index})`
+  const dot = baseName.lastIndexOf('.')
+  if (dot > 0) return baseName.slice(0, dot) + suffix + baseName.slice(dot)
+  return baseName + suffix
+}
+
 /** 路径的最后一段（名字）；根返回空串。 */
 export function remoteBaseName(path: string): string {
   const normalized = normalizeSegments(path)

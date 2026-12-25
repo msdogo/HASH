@@ -18,6 +18,8 @@ interface SettingsState {
   error: string | null
   /** 首屏读取（幂等：已在加载中时不重复发请求）。 */
   load: () => Promise<void>
+  /** 应用主进程广播的最新设置快照（跨窗口同步）。 */
+  apply: (data: SettingsData) => void
   /** 更换默认下载路径（非法值会返回错误码，界面据此提示）。返回是否成功。 */
   setDownloadDir: (dir: string) => Promise<boolean>
   /** 弹出选择框挑目录并写入；取消返回 null（不是错误）。 */
@@ -46,14 +48,29 @@ interface SettingsState {
   setWindowScale: (scale: MirrorWindowScale) => Promise<boolean>
 }
 
+/**
+ * 写入/推送版本号：防止「先发出的 load() 晚回来，把期间刚收到的 onChanged 新快照覆盖成旧值」。
+ */
+let revision = 0
+
 export const useSettingsStore = create<SettingsState>((set, get) => ({
   data: null,
   loading: false,
   error: null,
+  apply: (data) => {
+    revision += 1
+    set({ data, error: null })
+  },
   load: async () => {
     if (get().loading) return
+    const startRevision = revision
     set({ loading: true })
     const result = await window.api.settings.get()
+    if (revision !== startRevision) {
+      // 在这次 get 飞行的期间已经收到更新的推送或写入结果，不要用旧快照盖回去
+      set({ loading: false })
+      return
+    }
     if (!result.ok) {
       /*
        * 读取失败时**保留上一次的 data**：用户还能看到之前读到的目录，
@@ -71,6 +88,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       set({ error: result.error })
       return false
     }
+    revision += 1
     set({ data: result.data, error: null })
     return true
   },
@@ -91,6 +109,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       set({ error: result.error })
       return false
     }
+    revision += 1
     set({ data: result.data, error: null })
     return true
   },
@@ -100,6 +119,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       set({ error: result.error })
       return false
     }
+    revision += 1
     set({ data: result.data, error: null })
     return true
   },
@@ -109,6 +129,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       set({ error: result.error })
       return false
     }
+    revision += 1
     set({ data: result.data, error: null })
     return true
   },
@@ -118,7 +139,22 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       set({ error: result.error })
       return false
     }
+    revision += 1
     set({ data: result.data, error: null })
     return true
   },
 }))
+
+/**
+ * 订阅设置变更推送并返回退订函数（在 main.tsx 挂一次，窗口卸载时退订）。
+ *
+ * 顺序：先订阅、再拉首屏 —— 即使首屏 get 在途时另一个窗口刚改了设置，
+ * onChanged 推来的新快照也不会被晚到的 get 覆盖（由 revision 守住）。
+ */
+export function subscribeSettingsChanges(): () => void {
+  const unsubscribe = window.api.settings.onChanged((data) => {
+    useSettingsStore.getState().apply(data)
+  })
+  void useSettingsStore.getState().load()
+  return unsubscribe
+}

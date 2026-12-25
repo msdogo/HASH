@@ -98,6 +98,21 @@ export function assertRemoteSource(src: string): string {
   return safe
 }
 
+/**
+ * 校验 APK 拉取的可信源路径（仅主进程 pm path 的输出可以走这里）。
+ *
+ * 普通渲染层入队仍必须走 assertRemoteSource，/data 整棵子树照旧拒绝。
+ * 这里放宽的只有「pm path 给出的 /data/app/ 下 APK」这一类源：
+ * 仍然要求路径语法合法、是具体文件，且必须位于 /data/app/ 内，
+ * 不允许借这个入口去读 /data 下的其它文件。
+ */
+export function assertTrustedApkSource(src: string): string {
+  const safe = assertSafeRemotePath(src)
+  assertPlainName(fileNameOf(safe))
+  if (!safe.startsWith('/data/app/')) throw new Error(E_PROTECTED_PATH)
+  return safe
+}
+
 /*
  * 【第 2 轮复审】这里原本有一个 assertSameDevice（跨 FS 判定），但生产代码
  * 一次都没调用它 —— 真正生效的那份在 RemoteOps.move 内部（那里能拿到 client、
@@ -291,6 +306,35 @@ export class TransferService {
       direction: 'pull',
       src: remoteSrc,
       dst: dstAccess.path,
+      totalBytes: null,
+    })
+  }
+
+  /**
+   * 主进程可信 APK 拉取入队（只给 AppsService 调用，不挂 IPC）。
+   *
+   * 为什么单独留这个入口：APK 源在 /data/app 下，普通 enqueue 的路径闸门
+   * 必须继续拒绝 /data；而渲染层仍然只能传包名，不能直接调用这里。
+   * 源路径由主进程 pm path 取得，经 assertTrustedApkSource 校验后入队，
+   * 后续进度、取消、重试完全复用传输队列。
+   */
+  async enqueueApkPull(input: { serial: string; src: string; dst: string }): Promise<TransferTask> {
+    const remoteSrc = assertTrustedApkSource(input.src)
+    const localAccess = await resolveLocalPath(input.dst)
+    if (!localAccess.ok) throw new Error(localAccess.code)
+    assertPlainName(path.basename(localAccess.path))
+    let parentInfo
+    try {
+      parentInfo = statSync(path.dirname(localAccess.path))
+    } catch {
+      throw new Error(E_NOT_FOUND)
+    }
+    if (!parentInfo.isDirectory()) throw new Error(E_NOT_A_DIRECTORY)
+    return this.manager.enqueue({
+      serial: input.serial,
+      direction: 'pull',
+      src: remoteSrc,
+      dst: localAccess.path,
       totalBytes: null,
     })
   }

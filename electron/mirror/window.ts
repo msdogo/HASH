@@ -32,7 +32,9 @@ import {
   findWindowByTitle,
   focusEmbedded,
   hideEmbedded,
+  isEmbeddedFocused,
   isEmbeddedOnTop,
+  isEmbeddedVisible,
   raiseEmbedded,
   releaseStuckModifiers,
   resizeEmbedded,
@@ -41,6 +43,12 @@ import {
   windowRectOf,
   type EmbeddedWindow,
 } from './embed'
+import {
+  WM_PARENTNOTIFY,
+  parseParentNotifyClick,
+  pointInRect,
+  shouldRefocusEmbedded,
+} from './focus-guard'
 import { CH } from '../ipc/channels'
 
 /**
@@ -708,6 +716,10 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
           }
           return paintThenHide({ dataUrl: lastGoodFrame, motion: 'still' })
         }
+        const focusEmbeddedIfHostFocused = (): void => {
+          if (win.isDestroyed() || !win.isFocused()) return
+          focusEmbedded(childHwnd)
+        }
         const onEnterSizeMove = (): void => {
           if (win.isDestroyed() || dragFrozen) return
           dragFrozen = true
@@ -739,6 +751,11 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
           raiseEmbedded(hostHwnd, childHwnd)
           clearHostTopmost(hostHwnd)
           releaseStuckModifiers(childHwnd)
+          /*
+           * 拖拽开始时 SW_HIDE 会把 Win32 键盘焦点从 SDL_app 剥离回宿主/渲染层，
+           * SW_SHOW 不会自动恢复；松手后必须把焦点交回给 SDL_app，否则拖动窗口后无法打字。
+           */
+          focusEmbeddedIfHostFocused()
         }
         win.hookWindowMessage(WM_ENTERSIZEMOVE, onEnterSizeMove)
         win.hookWindowMessage(WM_EXITSIZEMOVE, onExitSizeMove)
@@ -757,6 +774,24 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
             win.webContents.send(CH.MIRROR_DRAG_FRAME, { dataUrl: '' })
           }
           dragFrozen = false
+        })
+        /*
+         * 点击画面区时零延迟交回键盘焦点。
+         *
+         * 用户点过右侧边栏或顶栏后，焦点会落到 Chrome_RenderWidgetHostHWND；
+         * 再点回手机画面时宿主已是前台（不会再触发 win.on('focus')），而 SDL3 对
+         * WM_LBUTTONDOWN 不会调 SetFocus。借 WM_PARENTNOTIFY 识别画面区点击立刻补交。
+         */
+        const onParentNotify = (wParam: Buffer, lParam: Buffer): void => {
+          if (win.isDestroyed() || dragFrozen || frameHeld) return
+          const click = parseParentNotifyClick(wParam, lParam)
+          if (click === null) return
+          if (!pointInRect(click, hostArea(win))) return
+          if (!isEmbeddedFocused(childHwnd)) focusEmbedded(childHwnd)
+        }
+        win.hookWindowMessage(WM_PARENTNOTIFY, onParentNotify)
+        entry.cleanup.push(() => {
+          if (!win.isDestroyed()) win.unhookWindowMessage(WM_PARENTNOTIFY)
         })
         /*
          * 把键盘焦点交给 scrcpy。
@@ -778,6 +813,12 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
           if (win.isDestroyed()) return
           releaseStuckModifiers(childHwnd)
           focusEmbedded(childHwnd)
+          // Chromium 可能在 BrowserWindow 'focus' 之后异步把焦点拉回渲染层，补一次短延迟复核
+          const recheck = setTimeout(() => {
+            if (win.isDestroyed() || !win.isFocused() || dragFrozen || frameHeld) return
+            if (!isEmbeddedFocused(childHwnd)) focusEmbedded(childHwnd)
+          }, 60)
+          recheck.unref?.()
         }
         /*
          * 窗口失焦时无条件释放嵌入子窗口的修饰键状态。
@@ -974,6 +1015,16 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
             raiseEmbedded(hostHwnd, childHwnd)
           }
           clearHostTopmost(hostHwnd)
+          if (
+            shouldRefocusEmbedded({
+              hostFocused: win.isFocused(),
+              embeddedVisible: isEmbeddedVisible(childHwnd),
+              embeddedFocused: isEmbeddedFocused(childHwnd),
+              hiddenByTransition: dragFrozen || frameHeld || animating || rotationHold,
+            })
+          ) {
+            focusEmbedded(childHwnd)
+          }
           /*
            * 几何自愈只比**宽高**，不比位置。
            *
@@ -1097,6 +1148,7 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
               win.webContents.send(CH.MIRROR_DRAG_FRAME, { dataUrl: '' })
               raiseEmbedded(hostHwnd, childHwnd)
               clearHostTopmost(hostHwnd)
+              focusEmbeddedIfHostFocused()
               rotationHold = false
               frameHeld = false
               rotationArmed = false
@@ -1331,6 +1383,7 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
             if (rotationHold) {
               showEmbedded(childHwnd)
               win.webContents.send(CH.MIRROR_DRAG_FRAME, { dataUrl: '' })
+              focusEmbeddedIfHostFocused()
             }
             rotationHold = false
             return
@@ -1398,6 +1451,7 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
           showEmbedded(childHwnd)
           win.webContents.send(CH.MIRROR_DRAG_FRAME, { dataUrl: '' })
           raiseEmbedded(hostHwnd, childHwnd)
+          focusEmbeddedIfHostFocused()
         }
         entry.cleanup.push(() => {
           if (!win.isDestroyed()) win.setOpacity(1)
@@ -1408,6 +1462,7 @@ export function createMirrorWindowManager(deps: MirrorWindowManagerDeps): Mirror
          * 顺序不能颠倒：先 show 再嵌的话，用户会先看到一个没有画面的空窗口。
          */
         revealOnce()
+        focusEmbeddedIfHostFocused()
       })()
     },
 

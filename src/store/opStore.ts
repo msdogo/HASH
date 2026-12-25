@@ -1,6 +1,7 @@
 import { create } from 'zustand'
-import type { OpItemResult } from '@shared/fs-ops'
+import type { OpItemResult, OpSummary } from '@shared/fs-ops'
 import { EMPTY_OP_STATE, opReducer, summarizeWithBlocked, type OpAction, type OpState } from '@shared/op-view'
+import { pasteGuard, shouldClearAfterPaste, type FileClipboard } from '@shared/clipboard'
 import { toErrorCode } from '@shared/errors'
 import { runDownload } from '@shared/download-flow'
 import { makePrepareDelete, type DeletePick } from '@shared/delete-flow'
@@ -23,9 +24,15 @@ interface FsOpResult {
 type OpCall = () => Promise<{ ok: true; data: FsOpResult } | { ok: false; error: string }>
 
 interface OpStoreState extends OpState {
+  /** 待粘贴的剪贴板（复制 / 剪切）；按 serial 校验归属。 */
+  clipboard: FileClipboard | null
   open: (action: OpAction) => void
   close: () => void
   dismissSummary: () => void
+  setClipboard: (next: FileClipboard | null) => void
+  clearClipboard: () => void
+  /** 把剪贴板粘贴到当前目录；实际执行了操作返回 true（调用方据此刷新目录）。 */
+  paste: (serial: string, dstDir: string) => Promise<boolean>
   /** 用当前列表打开删除确认框。返回 null 表示框已经打开。 */
   prepareDelete: (items: readonly DeletePick[]) => null
   remove: (serial: string, targets: string[], directories: string[]) => Promise<void>
@@ -53,32 +60,51 @@ export const useOpStore = create<OpStoreState>((set, get) => {
   })
 
   /** 统一的「跑一个操作」：置 busy → 调 → finish（成功/失败都收敛成逐项汇总）。 */
-  const run = async (call: OpCall): Promise<void> => {
+  const run = async (call: OpCall): Promise<OpSummary> => {
     get().open({ type: 'setBusy', busy: true })
     try {
       const result = await call()
       if (!result.ok) {
         // IPC 层失败（校验/会话/网络）：折算成一项失败，界面照样有话说
-        get().open({
-          type: 'finish',
-          summary: { ok: 0, failed: 1, total: 1, failures: [{ name: '', ok: false, code: result.error }] },
-        })
-        return
+        const summary: OpSummary = { ok: 0, failed: 1, total: 1, failures: [{ name: '', ok: false, code: result.error }] }
+        get().open({ type: 'finish', summary })
+        return summary
       }
-      get().open({ type: 'finish', summary: summarizeWithBlocked(result.data.results) })
+      const summary = summarizeWithBlocked(result.data.results)
+      get().open({ type: 'finish', summary })
+      return summary
     } catch (err) {
-      get().open({
-        type: 'finish',
-        summary: { ok: 0, failed: 1, total: 1, failures: [{ name: '', ok: false, code: toErrorCode(err) }] },
-      })
+      const summary: OpSummary = { ok: 0, failed: 1, total: 1, failures: [{ name: '', ok: false, code: toErrorCode(err) }] }
+      get().open({ type: 'finish', summary })
+      return summary
     }
   }
 
   return {
     ...EMPTY_OP_STATE,
+    clipboard: null,
     open: (action) => { set((state) => opReducer(state, action)) },
     close: () => { set((state) => opReducer(state, { type: 'close' })) },
     dismissSummary: () => { set((state) => opReducer(state, { type: 'dismissSummary' })) },
+    setClipboard: (next) => { set({ clipboard: next }) },
+    clearClipboard: () => { set((state) => (state.clipboard === null ? state : { clipboard: null })) },
+
+    paste: async (serial, dstDir) => {
+      const { clipboard, busy } = get()
+      const guard = pasteGuard(clipboard, { serial, dstDir, busy })
+      if (!guard.allowed || clipboard === null) return false
+      const active = clipboard
+      const sources = [...active.targets]
+      const summary = await run(async () => (
+        active.mode === 'copy'
+          ? window.api.fs.copy({ serial, sources, dstDir })
+          : window.api.fs.move({ serial, sources, dstDir })
+      ))
+      if (shouldClearAfterPaste(active.mode, summary) && get().clipboard === active) {
+        get().clearClipboard()
+      }
+      return true
+    },
 
     /**
      * 打开删除确认框。

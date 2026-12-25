@@ -20,8 +20,8 @@ export interface OpFacts {
   blocked: OpItemResult[]
 }
 
-/** 对话框种类。 */
-export type OpDialogKind = 'delete' | 'copy' | 'move' | 'newFolder' | 'rename'
+/** 对话框种类（复制/移动改为剪贴板粘贴，不再弹手输路径框）。 */
+export type OpDialogKind = 'delete' | 'newFolder' | 'rename'
 
 /** 当前打开的对话框。 */
 export interface OpDialog {
@@ -122,8 +122,6 @@ export function opReducer(state: OpState, action: OpAction): OpState {
 export function opKindLabelKey(kind: OpDialogKind): string {
   switch (kind) {
     case 'delete': return 'op.kind.delete'
-    case 'copy': return 'op.kind.copy'
-    case 'move': return 'op.kind.move'
     case 'newFolder': return 'op.kind.newFolder'
     case 'rename': return 'op.kind.rename'
     default: return 'op.kind.delete'
@@ -131,7 +129,7 @@ export function opKindLabelKey(kind: OpDialogKind): string {
 }
 
 /** 操作类型 → shared/fs-ops 的 OpKind（下载入口用）。 */
-export function opKindOf(kind: OpDialogKind): 'mkdir' | 'rename' | 'copy' | 'move' | 'delete' {
+export function opKindOf(kind: OpDialogKind): 'mkdir' | 'rename' | 'delete' {
   if (kind === 'newFolder') return 'mkdir'
   return kind
 }

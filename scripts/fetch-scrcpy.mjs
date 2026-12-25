@@ -13,7 +13,7 @@
  * - 任何失败都打印「手动补齐」指引后 exit 1，而不是抛看不懂的堆栈。
  */
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, rmSync, copyFileSync, readdirSync, statSync, createWriteStream } from 'node:fs'
+import { existsSync, mkdirSync, rmSync, copyFileSync, readdirSync, statSync, createWriteStream, chmodSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { pipeline } from 'node:stream/promises'
@@ -32,7 +32,16 @@ const EXE_PATH = path.join(DEST, EXE)
  * 否则用户拿到一份能启动但参数不认的二进制，报错信息还指向我们的代码。
  */
 const SCRCPY_VERSION = '5.0.1'
-const ZIP_NAME = 'scrcpy-win64-v' + SCRCPY_VERSION + '.zip'
+function resolveArchiveName() {
+  if (process.platform === 'win32') return 'scrcpy-win64-v' + SCRCPY_VERSION + '.zip'
+  if (process.platform === 'darwin') {
+    const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64'
+    return 'scrcpy-macos-' + arch + '-v' + SCRCPY_VERSION + '.tar.gz'
+  }
+  const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64'
+  return 'scrcpy-linux-' + arch + '-v' + SCRCPY_VERSION + '.tar.gz'
+}
+const ZIP_NAME = resolveArchiveName()
 const ZIP_URL = 'https://github.com/Genymobile/scrcpy/releases/download/v' + SCRCPY_VERSION + '/' + ZIP_NAME
 const LOCAL_ZIP = process.env.SCRCPY_ZIP ?? ''
 
@@ -108,15 +117,24 @@ async function main() {
     }
     console.log('[fetch-scrcpy] zip 大小 ' + String(Math.round(statSync(zipPath).size / 1024)) + ' KB')
 
-    // 解压：用 PowerShell 的 Expand-Archive（Windows 自带，不引第三方依赖）
+    // 解压：.tar.gz 走系统 tar，Windows .zip 优先 PowerShell Expand-Archive
     const unzipDir = path.join(tmp, 'x')
     mkdirSync(unzipDir, { recursive: true })
-    const ps = spawnSync(
-      'powershell',
-      ['-NoProfile', '-NonInteractive', '-Command', 'Expand-Archive -LiteralPath "' + zipPath + '" -DestinationPath "' + unzipDir + '" -Force'],
-      { encoding: 'utf8', timeout: 120000, windowsHide: true },
-    )
-    if (ps.status !== 0) fail('解压失败：' + (ps.stderr ?? '').trim())
+    if (ZIP_NAME.endsWith('.tar.gz')) {
+      const extracted = spawnSync('tar', ['-xzf', zipPath, '-C', unzipDir], {
+        encoding: 'utf8',
+        timeout: 120000,
+        windowsHide: true,
+      })
+      if (extracted.status !== 0) fail('解压失败：' + (extracted.stderr ?? '').trim())
+    } else {
+      const ps = spawnSync(
+        'powershell',
+        ['-NoProfile', '-NonInteractive', '-Command', 'Expand-Archive -LiteralPath "' + zipPath + '" -DestinationPath "' + unzipDir + '" -Force'],
+        { encoding: 'utf8', timeout: 120000, windowsHide: true },
+      )
+      if (ps.status !== 0) fail('解压失败：' + (ps.stderr ?? '').trim())
+    }
 
     const top = listDir(unzipDir)
     if (top.length === 0) fail('解压结果为空')
@@ -146,9 +164,12 @@ async function main() {
      * 于是「设备列表里能看到，投屏却认不出设备」这种最难查的错就出现了。
      * 删掉之后，缺 adb 会明确报错，而不是行为悄悄分叉。
      */
-    for (const name of ['adb.exe', 'AdbWinApi.dll', 'AdbWinUsbApi.dll']) {
+    for (const name of ['adb', 'adb.exe', 'AdbWinApi.dll', 'AdbWinUsbApi.dll']) {
       const p = path.join(DEST, name)
       if (existsSync(p)) rmSync(p, { force: true })
+    }
+    if (process.platform !== 'win32' && existsSync(EXE_PATH)) {
+      chmodSync(EXE_PATH, 0o755)
     }
 
     const version = probeScrcpyVersion(EXE_PATH)

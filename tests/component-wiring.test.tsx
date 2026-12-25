@@ -2,9 +2,11 @@ import { describe, it, expect } from 'vitest'
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { DeviceRail, pickRailData } from '../src/components/DeviceRail'
+import { ClipboardBar, type ClipboardBarProps } from '../src/components/ClipboardBar'
 import { OpDialogHost, pickDialogState, type OpDialogProps } from '../src/components/OpDialog'
 import { ContextMenu } from '../src/components/ContextMenu'
 import { FileTable } from '../src/components/FileTable'
+import { createClipboard } from '../src/shared/clipboard'
 import type { OpDialog } from '../src/shared/op-view'
 import { menuItemsFor } from '../src/shared/context-menu'
 import { errorText, t, tf } from '../src/shared/i18n'
@@ -309,25 +311,29 @@ function menuHtml(selectedCount: number): string {
 }
 
 describe('【R5-2】右键菜单真的渲染出用户裁决的菜单项（渲染期）', () => {
-  it('选中 1 项 → 重命名 / 删除 / 下载到本地 三项都在', () => {
+  it('选中 1 项 → 复制 / 剪切 / 重命名 / 下载到本地 / 删除 五项都在', () => {
     const html = menuHtml(1)
+    expect(html).toContain(t('op.toolbar.copy'))
+    expect(html).toContain(t('op.toolbar.cut'))
     expect(html).toContain(t('op.toolbar.rename'))
     expect(html).toContain(t('op.toolbar.delete'))
     expect(html).toContain(t('op.toolbar.download'))
     expect(html).toContain('data-testid="file-context-menu"')
   })
 
-  it('选中 2 项 → 只剩删除 / 下载到本地，重命名的文字完全不出现', () => {
+  it('选中 2 项 → 复制 / 剪切 / 下载到本地 / 删除，重命名的文字完全不出现', () => {
     const html = menuHtml(2)
     expect(html).not.toContain(t('op.toolbar.rename'))
+    expect(html).toContain(t('op.toolbar.copy'))
+    expect(html).toContain(t('op.toolbar.cut'))
     expect(html).toContain(t('op.toolbar.delete'))
     expect(html).toContain(t('op.toolbar.download'))
   })
 
-  it('选中 5 项 → 同样只有两项（数量再大也不加回来）', () => {
+  it('选中 5 项 → 同样只有四项（数量再大也不把重命名加回来）', () => {
     const html = menuHtml(5)
     expect(html).not.toContain(t('op.toolbar.rename'))
-    expect(html.match(/role="menuitem"/g)?.length).toBe(2)
+    expect(html.match(/role="menuitem"/g)?.length).toBe(4)
   })
 
   it('菜单项数量与 menuItemsFor 完全一致（渲染不自己增删）', () => {
@@ -370,7 +376,7 @@ describe('【R5-2】右键菜单真的渲染出用户裁决的菜单项（渲染
 
   it('菜单项逐个带 title（悬停可读，与工具条同一套 aria 习惯）', () => {
     const html = menuHtml(1)
-    for (const label of [t('op.toolbar.rename'), t('op.toolbar.delete'), t('op.toolbar.download')]) {
+    for (const label of [t('op.toolbar.copy'), t('op.toolbar.cut'), t('op.toolbar.rename'), t('op.toolbar.download'), t('op.toolbar.delete')]) {
       expect(html).toContain('title="' + label + '"')
     }
   })
@@ -502,5 +508,63 @@ describe('合并前复审 I/J：initial 为 undefined 时必须原样读 store�
     const dialog: OpDialog = { kind: 'delete', targets: [] }
     const picked = pickDialogState({}, { dialog, lastSummary: null })
     expect(picked.dialog).toBe(null)
+  })
+})
+
+function clipboardHtml(over: Partial<ClipboardBarProps>): string {
+  return renderToStaticMarkup(React.createElement(ClipboardBar, {
+    clipboard: createClipboard({
+      mode: 'copy',
+      serial: 'DEV1',
+      sourceDir: '/sdcard/TJH',
+      targets: ['/sdcard/TJH/DOWNLOAD'],
+    }),
+    serial: 'DEV1',
+    cwd: '/sdcard/DCIM',
+    busy: false,
+    onPaste: () => undefined,
+    onCancel: () => undefined,
+    ...over,
+  }))
+}
+
+describe('ClipboardBar：待粘贴状态条的渲染期门禁', () => {
+  it('复制态进入其他目录 → 主题浅橙条、显示条目名与「粘贴到此处」且按钮可点', () => {
+    const html = clipboardHtml({})
+    expect(html).toContain('data-testid="clipboard-bar"')
+    expect(html).toContain('bg-[#FFF4F0]')
+    expect(html).toContain(tf('op.clipboard.copyOne', { name: 'DOWNLOAD' }))
+    expect(isDisabled(buttonWithTitle(html, t('op.clipboard.pasteHere')))).toBe(false)
+  })
+
+  it('剪切态进入其他目录 → 琥珀条、显示「移动到此处」且按钮可点', () => {
+    const html = clipboardHtml({
+      clipboard: createClipboard({
+        mode: 'cut',
+        serial: 'DEV1',
+        sourceDir: '/sdcard/TJH',
+        targets: ['/sdcard/TJH/a.txt', '/sdcard/TJH/b.txt'],
+      }),
+    })
+    expect(html).toContain('bg-amber-50')
+    expect(html).toContain(tf('op.clipboard.cutMany', { count: 2, name: 'a.txt' }))
+    expect(isDisabled(buttonWithTitle(html, t('op.clipboard.moveHere')))).toBe(false)
+  })
+
+  it('停留在源目录 → 提示进入其他目录，且粘贴按钮禁用', () => {
+    const html = clipboardHtml({ cwd: '/sdcard/TJH' })
+    expect(html).toContain(t('op.clipboard.hintSameDir'))
+    expect(isDisabled(buttonWithTitle(html, t('op.clipboard.pasteHere')))).toBe(true)
+  })
+
+  it('进入被选文件夹自身内部 → 提示不能贴入自身，且粘贴按钮禁用', () => {
+    const html = clipboardHtml({ cwd: '/sdcard/TJH/DOWNLOAD/sub' })
+    expect(html).toContain(t('op.clipboard.hintIntoSelf'))
+    expect(isDisabled(buttonWithTitle(html, t('op.clipboard.pasteHere')))).toBe(true)
+  })
+
+  it('切换到其他设备或剪贴板为空 → 不渲染状态条', () => {
+    expect(clipboardHtml({ serial: 'DEV2' })).toBe('')
+    expect(clipboardHtml({ clipboard: null })).toBe('')
   })
 })

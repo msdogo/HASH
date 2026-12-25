@@ -16,5 +16,9 @@ build-info.json
 escrcpy-src/
 # 历史安装包备份（约 1 GB）：release/ 已忽略，这个目录同样不入库
 release2/
+release-*/
 # 本机排查投屏时的一次性调试产物（脚本 / 截图 / 日志）
 tmp-*
+# Tauri Rust 构建与自动生成产物
+src-tauri/target/
+src-tauri/gen/schemas/

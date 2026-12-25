@@ -768,6 +768,31 @@ export function rangeNames(
   return displays.slice(start, end + 1)
 }
 
+export interface WheelLike {
+  shiftKey: boolean
+  ctrlKey?: boolean
+  metaKey?: boolean
+  altKey?: boolean
+  deltaX: number
+  deltaY: number
+  deltaMode?: number
+}
+
+/**
+ * Windows / Chromium 下按住 Shift 滚动滚轮会被浏览器重映射成横向滚动（deltaX 非 0、deltaY 为 0），
+ * 导致纯纵向虚拟文件列表在 Shift 多选期间无法上下滚动。
+ * 将「仅按住 Shift 的滚轮事件」还原为纵向像素增量；未按 Shift 或同时按 Ctrl/Meta/Alt 时返回 0。
+ */
+export function shiftWheelVerticalDelta(event: WheelLike, pageHeight: number): number {
+  if (!event.shiftKey) return 0
+  if (event.ctrlKey === true || event.metaKey === true || event.altKey === true) return 0
+  const raw = event.deltaY !== 0 ? event.deltaY : event.deltaX
+  if (raw === 0 || !Number.isFinite(raw)) return 0
+  if (event.deltaMode === 1) return raw * ROW_HEIGHT
+  if (event.deltaMode === 2) return raw * Math.max(ROW_HEIGHT, pageHeight)
+  return raw
+}
+
 export type FileViewAction =
   /**
    * 请求跳转（进入子目录 / 面包屑 / 地址栏 / 上一级）：只登记目标，成功后由 resolve 提交 cwd。

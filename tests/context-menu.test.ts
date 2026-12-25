@@ -26,9 +26,9 @@ import {
 describe('R5-2 menuItemsFor：选中数量决定菜单项（断言完整 id 数组与顺序）', () => {
   const cases: { name: string; count: number; expected: string[] }[] = [
     { name: '0 项 → 空表（不渲染任何菜单）', count: 0, expected: [] },
-    { name: '1 项 → 重命名 / 删除 / 下载到本地', count: 1, expected: ['rename', 'delete', 'download'] },
-    { name: '2 项 → 删除 / 下载到本地（重命名整项不出现）', count: 2, expected: ['delete', 'download'] },
-    { name: '5 项 → 删除 / 下载到本地', count: 5, expected: ['delete', 'download'] },
+    { name: '1 项 → 复制 / 剪切 / 重命名 / 下载到本地 / 删除', count: 1, expected: ['copy', 'cut', 'rename', 'download', 'delete'] },
+    { name: '2 项 → 复制 / 剪切 / 下载到本地 / 删除（重命名整项不出现）', count: 2, expected: ['copy', 'cut', 'download', 'delete'] },
+    { name: '5 项 → 复制 / 剪切 / 下载到本地 / 删除（重命名整项不出现）', count: 5, expected: ['copy', 'cut', 'download', 'delete'] },
   ]
   for (const tableCase of cases) {
     it(tableCase.name, () => {
@@ -55,22 +55,29 @@ describe('R5-2 menuItemsFor：选中数量决定菜单项（断言完整 id 数�
 
   it('文案复用工具条已有的 i18n key（不新造重复文案）', () => {
     expect(menuItemsFor(1).map((item) => item.labelKey)).toEqual([
+      'op.toolbar.copy',
+      'op.toolbar.cut',
       'op.toolbar.rename',
-      'op.toolbar.delete',
       'op.toolbar.download',
+      'op.toolbar.delete',
     ])
-    expect(menuItemsFor(4).map((item) => item.labelKey)).toEqual(['op.toolbar.delete', 'op.toolbar.download'])
+    expect(menuItemsFor(4).map((item) => item.labelKey)).toEqual([
+      'op.toolbar.copy',
+      'op.toolbar.cut',
+      'op.toolbar.download',
+      'op.toolbar.delete',
+    ])
   })
 
   it('每次调用返回新数组（调用方就地排序/过滤不会污染下一次菜单）', () => {
     const first = menuItemsFor(1)
     first.pop()
-    expect(menuItemsFor(1).map((item) => item.id)).toEqual(['rename', 'delete', 'download'])
+    expect(menuItemsFor(1).map((item) => item.id)).toEqual(['copy', 'cut', 'rename', 'download', 'delete'])
   })
 
   it('单选与多选的常量与 menuItemsFor 的输出一致（单一来源）', () => {
-    expect(SINGLE_SELECTION_ACTIONS).toEqual(['rename', 'delete', 'download'])
-    expect(MULTI_SELECTION_ACTIONS).toEqual(['delete', 'download'])
+    expect(SINGLE_SELECTION_ACTIONS).toEqual(['copy', 'cut', 'rename', 'download', 'delete'])
+    expect(MULTI_SELECTION_ACTIONS).toEqual(['copy', 'cut', 'download', 'delete'])
   })
 })
 
@@ -92,9 +99,9 @@ describe('R5-2 isPrimaryPointerButton：右键的 mousedown 不得改变选中�
     }
     onMouseDown(2, 'b.txt')
     expect(selected).toEqual(['a.txt', 'b.txt', 'c.txt'])
-    // 现在 contextmenu 看到的是完整集合 → keep → 菜单按 3 项算（两项）
+    // 现在 contextmenu 看到的是完整集合 → keep → 菜单按 3 项算（多选四项）
     expect(contextSelectionFor('b.txt', selected)).toBe('keep')
-    expect(menuItemsFor(selected.length).map((item) => item.id)).toEqual(['delete', 'download'])
+    expect(menuItemsFor(selected.length).map((item) => item.id)).toEqual(['copy', 'cut', 'download', 'delete'])
   })
 
   it('对照：左键 mousedown 会塌缩选择（说明上面那条不是空转）', () => {
@@ -150,14 +157,14 @@ describe('R5-2 selectedCountAfterContext：菜单条数与右键后的实际选�
     }
   })
 
-  it('菜单项跟着这个数字走：右键未选中行永远拿到三项', () => {
+  it('菜单项跟着这个数字走：右键未选中行永远拿到单选五项', () => {
     const count = selectedCountAfterContext('c.txt', ['a.txt', 'b.txt'])
-    expect(menuItemsFor(count).map((item) => item.id)).toEqual(['rename', 'delete', 'download'])
+    expect(menuItemsFor(count).map((item) => item.id)).toEqual(['copy', 'cut', 'rename', 'download', 'delete'])
   })
 
-  it('菜单项跟着这个数字走：右键已选中的行（多选）拿到两项', () => {
+  it('菜单项跟着这个数字走：右键已选中的行（多选）拿到多选四项', () => {
     const count = selectedCountAfterContext('b.txt', ['a.txt', 'b.txt'])
-    expect(menuItemsFor(count).map((item) => item.id)).toEqual(['delete', 'download'])
+    expect(menuItemsFor(count).map((item) => item.id)).toEqual(['copy', 'cut', 'download', 'delete'])
   })
 })
 

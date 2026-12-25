@@ -85,6 +85,7 @@ function harness(options: {
     // 本文件不测投屏/按键：空壳只为满足 HandlerDeps（见 tests/mirror-*.test.ts）
     ...stubMirrorDeps(),
     emitInstallProgress: options.emitInstallProgress ?? (() => undefined),
+    emitSettings: () => undefined,
     drag: fakeDrag(),
   }
   const ipc = fakeIpc()

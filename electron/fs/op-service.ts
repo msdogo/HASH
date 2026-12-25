@@ -5,6 +5,7 @@ import {
   checkRemotePath,
   isProtectedRemotePath,
   isProtectedTransferPath,
+  numberedSiblingName,
   remoteBaseName,
   remoteJoin,
 } from '../../src/shared/path-guard'
@@ -25,7 +26,8 @@ import { RemoteOps, type OpsRunner } from './operations'
  * 1. **逐项容错**（裁决 4）：任何一项失败都不中断其余，结果数组长度恒等于入参；
  * 2. **先校验后执行**（裁决 1 / 2）：非法路径、受保护路径在做任何 IO 之前就被拦下，
  *    并在结果里单独标出（它们不是「执行失败」，是「根本没有尝试」）；
- * 3. **不覆盖**（裁决 3）：目标已存在一律失败，绝不静默替换用户的文件。
+ * 3. **不覆盖**（裁决 3）：底层 cp/mv 仍拒绝「目标已存在」；
+ *    批量复制/移动（含粘贴）在服务层自动换「stem (n).ext」落盘，绝不静默覆盖。
  */
 
 /** 服务依赖。 */
@@ -68,6 +70,24 @@ export class FsOpsService {
     if (!verdict.ok) return { path, ok: false, code: verdict.code }
     if (isProtectedRemotePath(verdict.path)) return { path: verdict.path, ok: false, code: E_PROTECTED_PATH }
     return { path: verdict.path, ok: true }
+  }
+
+  /**
+   * 在目标目录里挑一个尚不存在的路径（同名则依次尝试「name (1)」「name (2)」…）。
+   */
+  private async resolveUniqueTarget(ops: RemoteOps, dstDir: string, baseName: string): Promise<Gate> {
+    const MAX = 999
+    for (let n = 0; n <= MAX; n++) {
+      const nameVerdict = checkName(numberedSiblingName(baseName, n))
+      if (!nameVerdict.ok) return { ok: false, path: dstDir, code: nameVerdict.code }
+      const target = remoteJoin(dstDir, nameVerdict.name)
+      const verdict = checkRemotePath(target)
+      if (!verdict.ok) return { ok: false, path: target, code: verdict.code }
+      if ((await ops.statKind(verdict.path)) === undefined) {
+        return { ok: true, path: verdict.path }
+      }
+    }
+    return { ok: false, path: dstDir, code: E_OP_FAILED }
   }
 
 
@@ -194,7 +214,7 @@ export class FsOpsService {
    *
    * 每项的完整目标路径 = 目标目录 + 源的名字。目标目录本身先校验一次
    * （不存在/非法就整批失败得更清楚），但**每项仍然逐项执行**：
-   * 目标目录里可能有同名文件，那样只有那一项失败，其余照常。
+   * 目标目录里若有同名文件，自动加序号保存（如 file (1).txt），其余照常。
    *
    * 裁决 6：这里是「同一设备内 cp/mv」，不经过 USB，因此不排队、没有进度 ——
    * 它和「本地→手机」的传输是两条通道，那条走传输队列（见 transfer/service）。
@@ -240,8 +260,7 @@ export class FsOpsService {
       if (name === '') {
         return { name: source, ok: false, code: E_INVALID_PATH }
       }
-      const target = remoteJoin(dstGate.path, name)
-      const targetGate = checkRemotePath(target)
+      const targetGate = await this.resolveUniqueTarget(ops, dstGate.path, name)
       if (!targetGate.ok) return { name, ok: false, code: targetGate.code }
       const outcome = kind === 'copy'
         ? await ops.copy(gate.path, targetGate.path)

@@ -160,6 +160,39 @@ export function nextActiveSerial(
   return list.length > 0 ? list[0].serial : null
 }
 
+/** 右侧设备工作区（文件 / 应用）的可用状态。 */
+export type DeviceWorkspaceState = 'none' | 'online' | 'unauthorized' | 'offline' | 'unavailable'
+
+/**
+ * 判定当前选中设备对应的右侧工作区形态：
+ * - online：可正常列出与操作文件；
+ * - offline：设备已离线，应重置文件视图并展示默认离线提示页；
+ * - unauthorized：未授权，等待手机确认 USB 调试；
+ * - unavailable：恢复模式或未知状态，暂不可访问文件；
+ * - none：尚未选中任何设备。
+ */
+export function deviceWorkspaceState(
+  device: Pick<DeviceSession, 'status'> | undefined,
+): DeviceWorkspaceState {
+  if (device === undefined) return 'none'
+  if (device.status === 'device') return 'online'
+  if (device.status === 'unauthorized') return 'unauthorized'
+  if (device.status === 'offline') return 'offline'
+  return 'unavailable'
+}
+
+/** 提取当前在线设备的 serial 列表（供 fileStore.syncDevices 及时重置离线设备缓存）。 */
+export function onlineDeviceSerials(
+  devices: readonly Pick<DeviceSession, 'serial' | 'status'>[],
+): string[] {
+  return devices.filter((device) => device.status === 'device').map((device) => device.serial)
+}
+
+/** 取第一台在线设备（供离线默认页提供一键切换入口）。 */
+export function firstOnlineDevice(devices: readonly DeviceSession[]): DeviceSession | undefined {
+  return devices.find((device) => device.status === 'device')
+}
+
 /**
  * 单台设备的指纹（裁决 5：不变就不推送）。
  *

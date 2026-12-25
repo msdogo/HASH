@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useState } from 'react'
-import { Download, PackageOpen, Play, RefreshCw, Square, Trash2, X } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { Download, PackageOpen, Play, RefreshCw, Search, Smartphone, Square, Trash2, WifiOff, X } from 'lucide-react'
 import type { AppAction, AppDetail, AppEntry, InstallProgress } from '@shared/apps'
-import { formatBytes } from '@shared/transfer'
+import { deviceLabel, firstOnlineDevice } from '@shared/device-view'
 import {
   logApkInstalled,
   logApkPulled,
@@ -10,35 +10,19 @@ import {
 } from '@/store/logStore'
 import { versionLabel } from '@shared/apps'
 import { errorText, t, tf } from '@shared/i18n'
+import type { Page } from '@shared/nav'
+import { DeviceHeader } from '@/components/DeviceHeader'
 import { useDeviceStore } from '@/store/deviceStore'
 
-/**
- * 应用管理页（P1 第二批）。
- *
- * 只做三件事：把事件转成 window.api 调用、把结果转成 DOM、把危险动作先问一遍。
- * 所有判断（版本怎么显示、哪个动作要确认、失败码怎么翻）都在 @shared/apps 的
- * 纯函数里，那些有单测；这里不写任何业务判断。
- *
- * ===== 为什么列表不显示应用名 =====
- * 真机实测 dumpsys 里没有 labelRes / nonLocalizedLabel，拿不到中文应用名
- * （要拿得去解析 APK 的 resources.arsc，那是另一个量级的工程）。
- * 界面因此显示包名，并在页面里说明一句 —— 编一个假名字比显示包名更糟。
- */
 export interface AppsPageProps {
-  /**
-   * 渲染期注入（与 DeviceRail / OverviewPage 的 initial 同一手法）。
-   *
-   * 本工程没有 jsdom，SSR 只跑一次 render、拿不到事件，而 store 在 SSR 下取的是
-   * 初始快照。允许注入之后，「有应用 / 无应用 / 有错误」这些形态才能在渲染结果里被断言。
-   * 生产不传 → 读 store，行为与改前逐字相同。
-   */
+  page?: Page
+  onSelectPage?: (page: Page) => void
   initial?: Partial<{
     serial: string | null
     apps: AppEntry[]
     detail: AppDetail | null
     notice: string | null
     error: string | null
-    /** 安装进度（SSR 下无法触发真实推送，只能注入来断言进度条形态）。 */
     installing: InstallProgress | null
     loading: boolean
   }>
@@ -46,27 +30,27 @@ export interface AppsPageProps {
 
 export function AppsPage(props: AppsPageProps = {}) {
   const activeSerial = useDeviceStore((state) => state.activeSerial)
+  const devices = useDeviceStore((state) => state.devices)
+  const setActiveDevice = useDeviceStore((state) => state.setActive)
   const serial = props.initial !== undefined && 'serial' in props.initial
     ? (props.initial.serial ?? null)
     : activeSerial
+  const activeDevice = devices.find((device) => device.serial === serial)
+  const isOffline = activeDevice !== undefined && activeDevice.status === 'offline'
+  const isUnauthorized = activeDevice !== undefined && activeDevice.status === 'unauthorized'
+  const isDeviceUnavailable = activeDevice !== undefined && activeDevice.status !== 'device'
 
   const [apps, setApps] = useState<AppEntry[]>(props.initial?.apps ?? [])
   const [detail, setDetail] = useState<AppDetail | null>(props.initial?.detail ?? null)
   const [loading, setLoading] = useState(props.initial?.loading ?? false)
   const [notice, setNotice] = useState<string | null>(props.initial?.notice ?? null)
   const [error, setError] = useState<string | null>(props.initial?.error ?? null)
-  /** 待确认的危险动作（清数据 / 卸载）。 */
+  const [query, setQuery] = useState('')
   const [pending, setPending] = useState<{ action: AppAction; packageName: string } | null>(null)
-  /**
-   * 安装进度。
-   *
-   * null = 当前没有在装（按钮常态）；有值 = 正在装，按钮变成进度条。
-   * 进度来自主进程推送（push 阶段是真实字节数，pm install 阶段是不确定态）。
-   */
   const [installing, setInstalling] = useState<InstallProgress | null>(props.initial?.installing ?? null)
 
   const load = useCallback(async () => {
-    if (serial === null) return
+    if (serial === null || isDeviceUnavailable) return
     setLoading(true)
     setError(null)
     try {
@@ -76,24 +60,27 @@ export function AppsPage(props: AppsPageProps = {}) {
     } finally {
       setLoading(false)
     }
-  }, [serial])
+  }, [serial, isDeviceUnavailable])
 
-  useEffect(() => { void load() }, [load])
+  useEffect(() => {
+    if (isDeviceUnavailable) {
+      setApps([])
+      setDetail(null)
+      setError(null)
+      setNotice(null)
+      setQuery('')
+      setPending(null)
+      return
+    }
+    void load()
+  }, [load, isDeviceUnavailable])
 
-  /*
-   * 订阅安装进度。
-   *
-   * 为什么在页面级订阅而不是只包在按钮里：装包期间用户可能切页，
-   * 切回来时进度必须还在（订阅随页面卸载断开，但 install 的 Promise 仍由主进程推进，
-   * 下次进页面会拿到 null —— 这是可接受的：装完了列表会刷新，装失败了有错误提示）。
-   */
   useEffect(() => {
     return window.api.apps.onInstallProgress((payload) => {
       setInstalling(payload.phase === 'done' ? null : payload)
     })
   }, [])
 
-  /** 展开一个包的详情（逐包 dumpsys，只在用户点开时才查）。 */
   const openDetail = useCallback(async (packageName: string) => {
     if (serial === null) return
     if (detail !== null && detail.packageName === packageName) { setDetail(null); return }
@@ -102,20 +89,13 @@ export function AppsPage(props: AppsPageProps = {}) {
     setDetail(result.data)
   }, [serial, detail])
 
-  /** 非危险动作：直接执行。 */
   const run = useCallback(async (action: AppAction, packageName: string) => {
     if (serial === null) return
     setError(null)
-    // 每个动作的结果都同时进日志：顶部的 notice 是单槽的，会被下一条顶掉
-    /*
-     * 每个动作都要留两处痕迹：
-     *   - 顶部 notice / error：告诉用户「刚刚这一下成了没有」（单槽，会被顶掉）；
-     *   - 日志栏：带设备与包名，可回看 —— 连着操作好几个包时只有它能对上账。
-     */
     if (action === 'pullApk') {
       const result = await window.api.apps.pullApk({ serial, packageName, dstDir: '' })
       if (!result.ok) { setError(errorText(result.error)); logAppFailed(serial, result.error); return }
-      setNotice(tf('apps.pulled', { count: String(result.data.files.length) }))
+      setNotice(tf('apps.pullQueued', { count: String(result.data.files.length) }))
       logApkPulled(serial, packageName, result.data.files.length)
       return
     }
@@ -134,39 +114,28 @@ export function AppsPage(props: AppsPageProps = {}) {
     }
   }, [serial])
 
-  /**
-   * 安装本地 APK（P1 第二批的规格验收点：从手机拉 APK 再装回手机）。
-   *
-   * 入口放在页面顶部而不是每行：装 APK 与「哪一行」无关 —— 用户手上是一个
-   * 刚拉下来的文件，不是某个已安装的包。选完文件立刻安装，中间不给第二个确认框：
-   * 安装本身可逆（再卸载即可），而多一步只会让这条最常走的路径变慢。
-   */
   const installApk = useCallback(async () => {
     if (serial === null) return
     setError(null)
     const picked = await window.api.apps.pickApk()
     if (!picked.ok) { setError(errorText(picked.error)); logAppFailed(serial, picked.error); return }
-    // 取消选择返回空串（不是错误）：什么都不做，也不提示
     if (picked.data === '') return
     setInstalling({ serial, phase: 'preparing', apkName: '', doneBytes: 0, totalBytes: 0, percent: 0 })
     try {
       const result = await window.api.apps.install({ serial, apkPath: picked.data })
       if (!result.ok) {
         setError(errorText(result.error))
-        // 失败必须同时进日志：顶部的错误条会被下一条提示顶掉，日志不会
         logAppFailed(serial, result.error)
         return
       }
       setNotice(t('apps.installed'))
       logApkInstalled(serial, picked.data)
-      // 装完重新拉列表：新包（或升级后的版本号）应立刻可见
       await load()
     } finally {
       setInstalling(null)
     }
   }, [serial, load])
 
-  /** 危险动作：确认后才执行。 */
   const confirm = useCallback(async () => {
     if (pending === null || serial === null) return
     const { action, packageName } = pending
@@ -177,168 +146,249 @@ export function AppsPage(props: AppsPageProps = {}) {
     if (!result.ok) { setError(errorText(result.error)); logAppFailed(serial, result.error); return }
     const text = action === 'clearData' ? t('apps.cleared') : t('apps.uninstalled')
     setNotice(text)
-    // AppAction 是 'clearData' / 'uninstall'，日志 key 是过去式（'cleared' / 'uninstalled'）
     logAppAction(action === 'clearData' ? 'cleared' : 'uninstalled', serial, packageName)
-    // 卸载成功后重新拉列表：那个包已经不在设备上了
     if (action === 'uninstall') await load()
   }, [pending, serial, load])
 
+  const filtered = useMemo(() => {
+    const trimmed = query.trim().toLowerCase()
+    if (trimmed === '') return apps
+    return apps.filter((app) => app.packageName.toLowerCase().includes(trimmed))
+  }, [apps, query])
+
   if (serial === null) {
-    return <p className="p-8 text-sm text-neutral-500">{t('apps.noDevice')}</p>
+    return (
+      <div className="flex h-full flex-col items-center justify-center gap-2.5 p-8 text-center">
+        <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-[#D8DDE1] bg-[#EFF1F3] text-[#7C858E]">
+          <PackageOpen className="h-5 w-5" aria-hidden="true" />
+        </div>
+        <p className="text-[13px] text-[#4E565E]">{t('apps.noDevice')}</p>
+      </div>
+    )
   }
+
+  const fallbackOnline = firstOnlineDevice(devices)
+
   return (
-    <section className="flex h-full min-h-0 flex-col">
-      <header className="flex items-center gap-2 border-b border-neutral-300 px-3 py-1.5">
-        <PackageOpen className="h-3.5 w-3.5 text-neutral-500" aria-hidden="true" />
-        <h2 className="text-xs font-medium text-neutral-700">{t('apps.title')}</h2>
-        <span className="text-[11px] text-neutral-400">{apps.length}</span>
-        {/*
-          安装 APK：规格验收点「从手机拉 APK 再装回手机」的落地入口。
-          进度与阶段不在这里显示 —— 底部的日志栏横跨整宽、切页也不会丢，
-          装包期间用户切到别的页面照样看得见进度（这里只留入口按钮）。
-        */}
-        <button
-          type="button"
-          onClick={() => { void installApk() }}
-          disabled={installing !== null}
-          title={t('apps.action.installApk')}
-          className="ml-auto flex items-center gap-1 rounded border border-neutral-300 px-1.5 py-0.5 text-[11px] text-neutral-700 hover:bg-neutral-100 disabled:opacity-40"
-        >
-          <PackageOpen className="h-3 w-3" aria-hidden="true" />
-          {t('apps.action.installApk')}
-        </button>
-        <button
-          type="button"
-          onClick={() => { void load() }}
-          title={t('apps.reload')}
-          aria-label={t('apps.reload')}
-          className="rounded p-1 text-neutral-600 hover:bg-neutral-200 hover:text-neutral-900"
-        >
-          <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-        </button>
-      </header>
+    <section className="flex h-full min-h-0 flex-col bg-white">
+      <DeviceHeader
+        device={activeDevice}
+        page={props.page ?? 'apps'}
+        onSelectPage={props.onSelectPage}
+      />
+
+      {isOffline && activeDevice !== undefined ? (
+        <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
+          <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-[#D8DDE1] bg-[#EFF1F3] text-[#7C858E]">
+            <WifiOff className="h-5 w-5" aria-hidden="true" />
+          </div>
+          <div className="space-y-1">
+            <h3 className="text-[15px] font-bold text-[#141618]">{t('devices.offlineTitle')}</h3>
+            <p className="max-w-md text-[13px] leading-relaxed text-[#4E565E]">
+              {tf('devices.offlineHint', { name: deviceLabel(activeDevice) })}
+            </p>
+          </div>
+          {fallbackOnline !== undefined && (
+            <button
+              type="button"
+              onClick={() => { setActiveDevice(fallbackOnline.serial) }}
+              className="mt-1 inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#D8DDE1] bg-white px-3.5 text-[13px] font-medium text-[#141618] transition-colors duration-150 hover:border-[#7C858E] hover:bg-[#F7F8F9]"
+            >
+              <Smartphone className="h-3.5 w-3.5 text-[#E8491D]" aria-hidden="true" />
+              <span>{tf('devices.switchOnline', { name: deviceLabel(fallbackOnline) })}</span>
+            </button>
+          )}
+        </div>
+      ) : isUnauthorized ? (
+        <div className="flex flex-1 flex-col items-center justify-center gap-2.5 p-8 text-center">
+          <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-[#D8DDE1] bg-[#EFF1F3] text-[#7C858E]">
+            <Smartphone className="h-5 w-5" aria-hidden="true" />
+          </div>
+          <h3 className="text-[15px] font-bold text-[#141618]">{t('devices.unauthorizedWaitTitle')}</h3>
+          <p className="max-w-sm text-[13px] leading-relaxed text-[#4E565E]">{t('devices.unauthorizedHint')}</p>
+        </div>
+      ) : (
+        <>
+      <div className="flex shrink-0 items-center gap-3 border-b border-[#E5E8EB] bg-white px-5 py-2.5">
+        <div className="relative w-[260px] shrink-0">
+          <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#7C858E]" aria-hidden="true" />
+          <input
+            type="text"
+            value={query}
+            spellCheck={false}
+            aria-label={t('apps.searchPlaceholder')}
+            placeholder={t('apps.searchPlaceholder')}
+            onChange={(event) => { setQuery(event.target.value) }}
+            className="h-8 w-full rounded-lg border border-[#E5E8EB] bg-[#EFF1F3] pl-8 pr-7 text-[13px] text-[#141618] outline-none transition-colors duration-150 placeholder:text-[#7C858E] focus:border-[#E8491D] focus:bg-white"
+          />
+          {query !== '' && (
+            <button
+              type="button"
+              onClick={() => { setQuery('') }}
+              title={t('files.searchClear')}
+              aria-label={t('files.searchClear')}
+              className="absolute right-1.5 top-1/2 flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded text-[#7C858E] hover:bg-[#E5E8EB] hover:text-[#141618]"
+            >
+              <X className="h-3 w-3" aria-hidden="true" />
+            </button>
+          )}
+        </div>
+
+        <span className="text-xs tabular-nums text-[#7C858E]">
+          {tf('apps.count', { count: apps.length })}
+        </span>
+
+        <div className="ml-auto flex shrink-0 items-center gap-2">
+          <button
+            type="button"
+            onClick={() => { void load() }}
+            title={t('apps.reload')}
+            aria-label={t('apps.reload')}
+            className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-[#4E565E] transition-colors duration-150 hover:bg-[#EFF1F3] hover:text-[#141618]"
+          >
+            <RefreshCw className={'h-4 w-4 ' + (loading ? 'animate-spin' : '')} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            onClick={() => { void installApk() }}
+            disabled={installing !== null}
+            title={t('apps.action.installApk')}
+            className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#141618] px-3.5 text-[13px] font-semibold text-white transition-colors duration-150 hover:bg-[#282C30] disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            <PackageOpen className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>{t('apps.action.installApk')}</span>
+          </button>
+        </div>
+      </div>
 
       {notice !== null && (
-        <div className="flex items-start gap-1 border-b border-neutral-200 bg-neutral-50 px-3 py-1 text-[11px] text-neutral-600">
+        <div className="flex items-center gap-2 border-b border-[#E5E8EB] bg-[#F7F8F9] px-5 py-1.5 text-xs text-[#4E565E]">
           <span className="flex-1">{notice}</span>
-          <button type="button" onClick={() => { setNotice(null) }} title={t('batch.result.dismiss')}>
-            <X className="h-3 w-3" aria-hidden="true" />
+          <button
+            type="button"
+            onClick={() => { setNotice(null) }}
+            title={t('batch.result.dismiss')}
+            className="rounded p-0.5 text-[#7C858E] hover:bg-[#EFF1F3] hover:text-[#141618]"
+          >
+            <X className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
         </div>
       )}
 
       {error !== null && (
-        <div className="flex items-start gap-1 border-b border-red-200 bg-red-50 px-3 py-1 text-[11px] text-red-600">
+        <div className="flex items-center gap-2 border-b border-red-200 bg-red-50 px-5 py-1.5 text-xs text-red-600">
           <span className="flex-1">{error}</span>
-          <button type="button" onClick={() => { setError(null) }} title={t('batch.result.dismiss')}>
-            <X className="h-3 w-3" aria-hidden="true" />
+          <button
+            type="button"
+            onClick={() => { setError(null) }}
+            title={t('batch.result.dismiss')}
+            className="rounded p-0.5 text-red-500 hover:bg-red-100"
+          >
+            <X className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
         </div>
       )}
 
-      <div className="min-h-0 flex-1 overflow-auto">
+      <div className="min-h-0 flex-1 overflow-auto px-2.5 py-1.5">
         {loading && apps.length === 0 && (
-          <p className="p-6 text-xs text-neutral-500">{t('apps.loading')}</p>
+          <p className="py-16 text-center text-[13px] text-[#7C858E]">{t('apps.loading')}</p>
         )}
         {!loading && apps.length === 0 && (
-          <p className="p-6 text-xs text-neutral-500">{t('apps.empty')}</p>
+          <div className="flex flex-col items-center justify-center gap-2 py-16 text-center">
+            <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-[#D8DDE1] bg-[#EFF1F3] text-[#7C858E]">
+              <PackageOpen className="h-5 w-5" aria-hidden="true" />
+            </div>
+            <p className="text-[13px] text-[#4E565E]">{t('apps.empty')}</p>
+          </div>
         )}
-        {apps.length > 0 && (
-          <table className="w-full text-[11px]">
-            <thead className="sticky top-0 bg-neutral-50 text-neutral-500">
-              <tr>
-                <th className="px-3 py-1 text-left font-medium">{t('apps.column.package')}</th>
-                <th className="px-3 py-1 text-left font-medium">{t('apps.column.version')}</th>
-                <th className="px-3 py-1 text-right font-medium">{t('apps.column.actions')}</th>
-              </tr>
-            </thead>
-            <tbody>
-              {apps.map((app) => {
-                const expanded = detail !== null && detail.packageName === app.packageName
-                return (
-                  <tr key={app.packageName} className="border-t border-neutral-200 hover:bg-neutral-50">
-                    <td className="px-3 py-1">
-                      <button
-                        type="button"
-                        onClick={() => { void openDetail(app.packageName) }}
-                        title={app.packageName}
-                        className="text-left text-neutral-900 hover:underline"
-                      >
-                        {app.packageName}
-                      </button>
-                      {expanded && (
-                        <div className="mt-0.5 text-[10px] text-neutral-500">
-                          {t('apps.column.version')}: {versionLabel(detail ?? undefined)}
-                        </div>
-                      )}
-                    </td>
-                    <td className="px-3 py-1 text-neutral-600">
+        {!loading && apps.length > 0 && filtered.length === 0 && (
+          <p className="py-16 text-center text-[13px] text-[#7C858E]">{t('apps.emptySearch')}</p>
+        )}
+        {filtered.length > 0 && (
+          <div className="divide-y divide-[#EFF1F3]">
+            {filtered.map((app) => {
+              const expanded = detail !== null && detail.packageName === app.packageName
+              return (
+                <div
+                  key={app.packageName}
+                  className="flex items-center gap-3 rounded-lg px-2.5 py-2.5 transition-colors duration-150 hover:bg-[#F7F8F9]"
+                >
+                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[#E5E8EB] bg-[#F7F8F9] text-[#E8491D]">
+                    <PackageOpen className="h-4 w-4" aria-hidden="true" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <button
+                      type="button"
+                      onClick={() => { void openDetail(app.packageName) }}
+                      title={app.packageName}
+                      className="block max-w-full truncate text-left text-[13px] font-medium text-[#141618] hover:text-[#E8491D]"
+                    >
+                      {app.packageName}
+                    </button>
+                    <div className="mt-0.5 text-xs tabular-nums text-[#7C858E]">
                       {expanded ? versionLabel(detail ?? undefined) : String(app.versionCode)}
-                    </td>
-                    <td className="px-3 py-1">
-                      <div className="flex items-center justify-end gap-0.5">
-                        <ActionButton
-                          icon={<Download className="h-3 w-3" />}
-                          label={t('apps.action.pullApk')}
-                          onClick={() => { void run('pullApk', app.packageName) }}
-                        />
-                        <ActionButton
-                          icon={<Play className="h-3 w-3" />}
-                          label={t('apps.action.launch')}
-                          onClick={() => { void run('launch', app.packageName) }}
-                        />
-                        <ActionButton
-                          icon={<Square className="h-3 w-3" />}
-                          label={t('apps.action.forceStop')}
-                          onClick={() => { void run('forceStop', app.packageName) }}
-                        />
-                        <ActionButton
-                          icon={<RefreshCw className="h-3 w-3" />}
-                          label={t('apps.action.clearData')}
-                          danger
-                          onClick={() => { setPending({ action: 'clearData', packageName: app.packageName }) }}
-                        />
-                        <ActionButton
-                          icon={<Trash2 className="h-3 w-3" />}
-                          label={t('apps.action.uninstall')}
-                          danger
-                          onClick={() => { setPending({ action: 'uninstall', packageName: app.packageName }) }}
-                        />
-                      </div>
-                    </td>
-                  </tr>
-                )
-              })}
-            </tbody>
-          </table>
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <ActionButton
+                      icon={<Play className="h-3.5 w-3.5" aria-hidden="true" />}
+                      label={t('apps.action.launch')}
+                      onClick={() => { void run('launch', app.packageName) }}
+                    />
+                    <ActionButton
+                      icon={<Download className="h-3.5 w-3.5" aria-hidden="true" />}
+                      label={t('apps.action.pullApk')}
+                      onClick={() => { void run('pullApk', app.packageName) }}
+                    />
+                    <ActionButton
+                      icon={<Square className="h-3.5 w-3.5" aria-hidden="true" />}
+                      label={t('apps.action.forceStop')}
+                      onClick={() => { void run('forceStop', app.packageName) }}
+                    />
+                    <ActionButton
+                      icon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
+                      label={t('apps.action.clearData')}
+                      danger
+                      onClick={() => { setPending({ action: 'clearData', packageName: app.packageName }) }}
+                    />
+                    <ActionButton
+                      icon={<Trash2 className="h-3.5 w-3.5" aria-hidden="true" />}
+                      label={t('apps.action.uninstall')}
+                      danger
+                      onClick={() => { setPending({ action: 'uninstall', packageName: app.packageName }) }}
+                    />
+                  </div>
+                </div>
+              )
+            })}
+          </div>
         )}
       </div>
 
-      {/* 危险动作的二次确认（清数据 / 卸载不可撤销） */}
       {pending !== null && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30">
-          <div className="w-96 rounded border border-neutral-300 bg-white p-4 shadow-lg">
-            <h3 className="text-sm font-medium text-neutral-900">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 backdrop-blur-[2px]">
+          <div className="w-[420px] max-w-[92vw] rounded-xl border border-[#D8DDE1] bg-white p-5 shadow-[0_24px_64px_-16px_rgba(20,22,24,0.24)]">
+            <h3 className="text-[15px] font-semibold text-red-600">
               {pending.action === 'clearData' ? t('apps.confirm.clearData.title') : t('apps.confirm.uninstall.title')}
             </h3>
-            <p className="mt-2 text-xs leading-relaxed text-neutral-600">
+            <p className="mt-2.5 text-[13px] leading-relaxed text-[#4E565E]">
               {tf(
                 pending.action === 'clearData' ? 'apps.confirm.clearData.body' : 'apps.confirm.uninstall.body',
                 { packageName: pending.packageName },
               )}
             </p>
-            <div className="mt-4 flex justify-end gap-2">
+            <div className="mt-5 flex justify-end gap-2">
               <button
                 type="button"
                 onClick={() => { setPending(null) }}
-                className="rounded border border-neutral-300 px-2 py-1 text-xs text-neutral-700 hover:bg-neutral-100"
+                className="h-8 rounded-lg border border-[#D8DDE1] bg-white px-3.5 text-[13px] font-medium text-[#141618] transition-colors duration-150 hover:bg-[#F7F8F9]"
               >
                 {t('apps.confirm.cancel')}
               </button>
               <button
                 type="button"
                 onClick={() => { void confirm() }}
-                className="rounded bg-red-600 px-2 py-1 text-xs font-medium text-white hover:bg-red-700"
+                className="h-8 rounded-lg bg-red-600 px-3.5 text-[13px] font-medium text-white transition-colors duration-150 hover:bg-red-700"
               >
                 {t('apps.confirm.ok')}
               </button>
@@ -346,11 +396,12 @@ export function AppsPage(props: AppsPageProps = {}) {
           </div>
         </div>
       )}
+        </>
+      )}
     </section>
   )
 }
 
-/** 一个图标按钮（纯展示：不读 store、不做判断）。 */
 function ActionButton(props: { icon: React.ReactNode; label: string; onClick: () => void; danger?: boolean }) {
   return (
     <button
@@ -359,13 +410,14 @@ function ActionButton(props: { icon: React.ReactNode; label: string; onClick: ()
       title={props.label}
       aria-label={props.label}
       className={
-        'rounded p-1 ' +
+        'inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs font-medium transition-colors duration-150 ' +
         (props.danger === true
           ? 'text-red-600 hover:bg-red-50'
-          : 'text-neutral-600 hover:bg-neutral-200 hover:text-neutral-900')
+          : 'text-[#4E565E] hover:bg-[#EFF1F3] hover:text-[#141618]')
       }
     >
       {props.icon}
+      <span className="hidden lg:inline">{props.label}</span>
     </button>
   )
 }

@@ -100,6 +100,15 @@ export const CH = {
   SETTINGS_PICK_DOWNLOAD_DIR: 'settings:pick-download-dir',
   /** invoke：恢复默认下载路径（写回系统「下载」目录）。 */
   SETTINGS_RESET_DOWNLOAD_DIR: 'settings:reset-download-dir',
+  /**
+   * event（主进程 → 所有渲染窗口）：设置已变更，推最新 SettingsData 快照。
+   *
+   * 设置窗口是独立 BrowserWindow，与主窗口各自持有独立的 Zustand store。
+   * 写设置成功后只靠 invoke 返回值回传，主窗口里的 FilesPage 会一直抱着旧的
+   * downloadDir（下载落到旧目录、双击预检也去旧目录判重复）。
+   * 广播整份快照后，所有存活窗口的 settingsStore 立刻同步。
+   */
+  SETTINGS_CHANGED: 'settings:changed',
 
   /* ===== R9：按设备序列号记住上次停留的目录 ===== */
   /**
@@ -201,6 +210,13 @@ export const CH = {
    */
   DEVICE_KEYEVENT: 'device:keyevent',
   /*
+   * 关机 / 重启（投屏侧边栏电源键下面的两个按钮）。
+   *
+   * 与 DEVICE_KEYEVENT 分开：那条只发 keyevent，这条只接受 shutdown / reboot
+   * 两个枚举。真正的 adb 参数在主进程查表，渲染层传不进命令片段。
+   */
+  DEVICE_POWER: 'device:power',
+  /*
    * 横竖屏切换（投屏侧边栏顶部的按钮）。
    *
    * 与 DEVICE_KEYEVENT 分开一条通道：那条收的是「六个枚举按键」，这条只收一个
@@ -296,6 +312,7 @@ export const INVOKE_CHANNELS = [
   CH.WINDOW_OPEN_SETTINGS,
   // 设备按键 + 投屏
   CH.DEVICE_KEYEVENT,
+  CH.DEVICE_POWER,
   CH.DEVICE_ROTATE,
   CH.MIRROR_START,
   CH.MIRROR_STOP,
@@ -315,6 +332,7 @@ export const EVENT_CHANNELS = [
   CH.WINDOW_MAXIMIZED_CHANGED,
   CH.MIRROR_CHANGED,
   CH.MIRROR_DRAG_FRAME,
+  CH.SETTINGS_CHANGED,
 ] as const
 
 export function isInvokeChannel(channel: string): boolean {

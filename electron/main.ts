@@ -402,19 +402,20 @@ const captureService = new CaptureService({
  * 应用管理服务（P1 第二批）。
  *
  * 与其它服务一样在模块顶层构造：IPC handler 必须尽早注册，而 handler 依赖它。
- * 拉 APK 走主进程直接 adb pull（源在 /data/app，传输队列的闸门拒绝 /data 整棵子树）——
- * 理由写在 electron/apps/service.ts 的文件头。
+ * 拉 APK 通过 TransferService.enqueueApkPull 入队（仅主进程可信入口）——
+ * 进度、取消与重试复用传输队列；普通 enqueue 的 /data 闸门保持不变。
  */
 const appsService = new AppsService({
   devices,
   clientFor: (serial) => createClient(serial),
   adbPath: () => (adbState.state === 'ok' ? adbState.path : ''),
   defaultDstDir: () => settings().getDownloadDir(),
+  enqueueApkPull: (input) => transfer.enqueueApkPull(input),
 })
 
 
 /**
- * 设备按键服务（投屏侧边栏的六个按钮）。
+ * 设备按键服务（投屏侧边栏的按键，以及关机/重启）。
  *
  * adbPath 传 getter：构造时机早于自检完成，与 capture/apps 同一手法。
  */
@@ -975,7 +976,10 @@ app.whenReady().then(async () => {
              * 默认路径给当前生效的下载目录，用户再次打开时从上次的位置开始。
              */
             pickDownloadDir: async () => {
-              const win = BrowserWindow.getAllWindows()[0]
+              const win =
+                settingsWindow !== undefined && !settingsWindow.isDestroyed()
+                  ? settingsWindow
+                  : BrowserWindow.getAllWindows()[0]
               if (win === undefined) return ''
               const current = settings().getDownloadDir()
               const picked = await dialog.showOpenDialog(win, {
@@ -1021,6 +1025,18 @@ app.whenReady().then(async () => {
               // 投屏窗口大小档位（全局一套）：同上，一份设置文件、同一条降级范式
               getWindowScale: () => settings().getWindowScale(),
               setWindowScale: (scale) => settings().setWindowScale(scale),
+            },
+            /*
+             * 设置变更 → 所有存活窗口。
+             *
+             * 设置页在独立子窗口里运行，与主窗口的 FilesPage 不共享渲染进程内存；
+             * 写设置成功后必须广播最新快照，否则主窗口的下载与双击预检都会停在旧目录。
+             */
+            emitSettings: (data) => {
+              for (const win of BrowserWindow.getAllWindows()) {
+                if (win.isDestroyed()) continue
+                win.webContents.send(CH.SETTINGS_CHANGED, data)
+              }
             },
             transfer: transfer.controller,
             batch: batchService,

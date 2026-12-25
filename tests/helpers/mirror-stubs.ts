@@ -24,6 +24,7 @@ export function stubMirrorDeps(): {
 } {
   const keys: KeyService = {
     press: async (_serial: string, _key: DeviceKey): Promise<void> => undefined,
+    powerAction: async (): Promise<void> => undefined,
   }
   const mirror: MirrorService = {
     start: async (serial: string): Promise<MirrorSession> => ({

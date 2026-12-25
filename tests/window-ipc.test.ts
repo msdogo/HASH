@@ -56,6 +56,7 @@ function harness() {
     apps: fakeApps(),
     pickApk: async () => '',
     emitInstallProgress: () => undefined,
+    emitSettings: () => undefined,
     windowOf: (event) => pickWindow(event),
     closeWindowOf: (event) => { closings.push((event as { name?: string }).name ?? 'main') },
     openSettings: () => { opened.push('settings') },

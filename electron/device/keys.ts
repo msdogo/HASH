@@ -1,6 +1,14 @@
 import type { DeviceSession } from '../../src/shared/types'
 import { E_ADB_NOT_FOUND, E_BAD_ARGS, E_DEVICE_OFFLINE, E_NO_SERIAL } from '../../src/shared/errors'
-import { isDeviceKey, keyCodeOf, type DeviceKey } from '../../src/shared/device-key'
+import {
+  isDeviceKey,
+  isDevicePowerAction,
+  keyCodeOf,
+  powerArgvOf,
+  powerLinkDropped,
+  type DeviceKey,
+  type DevicePowerAction,
+} from '../../src/shared/device-key'
 
 /**
  * 执行一条 adb 命令所需的最小面（AdbClient 天然满足它）。
@@ -30,6 +38,13 @@ export type KeyController = KeyService
 export interface KeyService {
   /** 给某台设备发一次按键；失败抛带错误码的 Error（IPC 层收敛成 IpcResult）。 */
   press(serial: string, key: DeviceKey): Promise<void>
+  /**
+   * 关机或重启。
+   *
+   * 与 press 分开：那条只发 keyevent，这条只发 powerArgvOf 查到的固定参数。
+   * 设备在命令生效后掉线，不算失败（见 powerLinkDropped）。
+   */
+  powerAction(serial: string, action: DevicePowerAction): Promise<void>
 }
 
 /**
@@ -39,6 +54,12 @@ export interface KeyService {
  * 超时只可能是「设备卡死/掉线」，那种情况下等更久也等不到结果。
  */
 const KEY_TIMEOUT_MS = 5_000
+
+/**
+ * 关机/重启比按键慢：adb 要等设备收下命令，设备随即断开。
+ * 15 秒足够等到「已接受」或「链路已断」；再久也只是设备没反应。
+ */
+const POWER_TIMEOUT_MS = 15_000
 
 /**
  * 设备按键服务（P1 第三批：投屏侧边栏的六个按钮）。
@@ -57,14 +78,20 @@ const KEY_TIMEOUT_MS = 5_000
  * ④ 按键名非法 → E_BAD_ARGS，且**不发命令**。
  */
 export function createKeyService(deps: KeyServiceDeps): KeyService {
+  /** 按键与关机/重启共用的前置检查。返回已定位的 adb 路径。 */
+  const requireOnline = (serial: string): string => {
+    const adb = deps.adbPath()
+    if (adb === '') throw new Error(E_ADB_NOT_FOUND)
+
+    const session = deps.devices.get(serial)
+    if (session === undefined) throw new Error(E_NO_SERIAL)
+    if (session.status !== 'device') throw new Error(E_DEVICE_OFFLINE)
+    return adb
+  }
+
   return {
     async press(serial: string, key: DeviceKey): Promise<void> {
-      const adb = deps.adbPath()
-      if (adb === '') throw new Error(E_ADB_NOT_FOUND)
-
-      const session = deps.devices.get(serial)
-      if (session === undefined) throw new Error(E_NO_SERIAL)
-      if (session.status !== 'device') throw new Error(E_DEVICE_OFFLINE)
+      const adb = requireOnline(serial)
 
       if (!isDeviceKey(key)) throw new Error(E_BAD_ARGS)
       const code = keyCodeOf(key)
@@ -82,6 +109,27 @@ export function createKeyService(deps: KeyServiceDeps): KeyService {
        * 再分几种码只会让每个码的文案都写成「稍后重试」。
        */
       if (result.code !== 0) throw new Error(E_DEVICE_OFFLINE)
+    },
+
+    async powerAction(serial: string, action: DevicePowerAction): Promise<void> {
+      const adb = requireOnline(serial)
+
+      if (!isDevicePowerAction(action)) throw new Error(E_BAD_ARGS)
+      const argv = powerArgvOf(action)
+      if (argv.length === 0) throw new Error(E_BAD_ARGS)
+
+      const result = await deps.clientFor(serial).run(argv, {
+        adbPath: adb,
+        timeoutMs: POWER_TIMEOUT_MS,
+      })
+      /*
+       * 退出码 0：设备收下了命令。
+       * 非 0 但输出是断链：命令已经生效，设备正在关机或重启。
+       * 其余非 0（权限、命令不存在）才是真失败。
+       */
+      if (result.code !== 0 && !powerLinkDropped(result.stderr + '\n' + result.stdout)) {
+        throw new Error(E_DEVICE_OFFLINE)
+      }
     },
   }
 }
