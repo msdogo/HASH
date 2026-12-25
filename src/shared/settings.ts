@@ -1,5 +1,6 @@
 import type { AdbState, AdbSource } from './types'
 import type { MirrorWindowScale } from './mirror'
+import type { AppLanguage } from './i18n'
 
 /**
  * 设置页与「默认下载路径」的共享类型与纯规则（R2-2）。
@@ -112,6 +113,8 @@ export interface SettingsData {
   mirrorMaxSize?: number
   /** 投屏帧率上限（FPS；0 = 不限；默认 60）。 */
   mirrorMaxFps?: number
+  /** 界面语言（'zh' = 简体中文，'en' = English；默认 'zh'）。 */
+  language?: AppLanguage
 }
 
 /* ============ 绝对路径判定（shared 不能 import node:path） ============ */

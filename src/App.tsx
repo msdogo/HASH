@@ -8,6 +8,7 @@ import { FilesPage } from '@/pages/FilesPage'
 import { OverviewPage } from '@/pages/OverviewPage'
 import { AppsPage } from '@/pages/AppsPage'
 import { useTransferStore } from '@/store/transferStore'
+import { useSettingsStore } from '@/store/settingsStore'
 import { Settings } from 'lucide-react'
 import appIcon from '@/assets/app-icon.png'
 import { t } from '@shared/i18n'
@@ -48,6 +49,9 @@ function isSettingsWindow(props: AppProps): boolean {
 }
 
 export function App(props: AppProps = {}) {
+  // 订阅语言设置，保证主窗口、设置窗口和投屏窗口在切换中英文时全部即时重绘
+  const _language = useSettingsStore((state) => state.data?.language ?? 'zh')
+  void _language
   const [page, setPage] = useState<Page>(props.initial?.page ?? 'files')
   const [transferOpen, setTransferOpen] = useState(false)
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => readStoredSidebarWidth())

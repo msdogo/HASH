@@ -19,6 +19,14 @@
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
+html,
+body,
+#root {
+  height: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+
 body {
   background: var(--bg-chassis);
   color: var(--ink-primary);

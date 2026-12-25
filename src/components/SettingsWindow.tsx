@@ -9,7 +9,7 @@ export interface SettingsWindowProps {
 
 export function SettingsWindow(props: SettingsWindowProps = {}) {
   return (
-    <div className="flex h-screen flex-col bg-[#E9ECEE] text-[#141618]">
+    <div className="flex h-screen flex-col overflow-hidden bg-[#E9ECEE] text-[#141618]">
       <header
         data-tauri-drag-region
         className="flex h-[44px] shrink-0 items-stretch bg-[#E9ECEE] pl-3.5"

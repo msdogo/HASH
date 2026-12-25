@@ -1,4 +1,23 @@
 import { ERROR_CODES, type ErrorCode } from './errors'
+import { errorTextsEn, messagesEn } from './i18n-en'
+
+export type AppLanguage = 'zh' | 'en'
+export const APP_LANGUAGES: readonly AppLanguage[] = ['zh', 'en'] as const
+export const DEFAULT_APP_LANGUAGE: AppLanguage = 'zh'
+
+export function isAppLanguage(value: unknown): value is AppLanguage {
+  return value === 'zh' || value === 'en'
+}
+
+let currentLanguage: AppLanguage = DEFAULT_APP_LANGUAGE
+
+export function getLanguage(): AppLanguage {
+  return currentLanguage
+}
+
+export function setLanguage(lang: AppLanguage): void {
+  currentLanguage = isAppLanguage(lang) ? lang : DEFAULT_APP_LANGUAGE
+}
 
 /**
  * 全部用户可见文案（裁决 3：错误码中文人话集中在这里）。
@@ -440,6 +459,11 @@ const messages: Record<string, string> = {
   'batch.configurePush': '推送文件',
   'batch.configureShell': '执行命令',
   'batch.filesPicked': '已选 {count} 个文件',
+  'settings.group.general': '通用',
+  'settings.language.title': '界面语言',
+  'settings.language.desc': '切换应用与设置页面的显示语言，修改后所有窗口立即生效',
+  'settings.language.zh': '简体中文',
+  'settings.language.en': 'English',
   'settings.group.download': '文件下载',
   'settings.group.mirror': '投屏体验',
   'settings.group.env': '运行环境与关于',
@@ -514,6 +538,9 @@ const errorTexts: Record<ErrorCode, string> = {
 
 /** 取一条已注册文案；未注册时原样返回 key（便于开发期发现漏登记）。 */
 export function t(key: string): string {
+  if (currentLanguage === 'en') {
+    return messagesEn[key] ?? messages[key] ?? key
+  }
   return messages[key] ?? key
 }
 
@@ -528,12 +555,18 @@ export function tf(key: string, params: Record<string, string | number>): string
 }
 
 /**
- * 错误码 → 中文人话。表外码回退成「未知错误（原码）」，
+ * 错误码 → 当前语言人话。表外码回退成带原始码的兜底文案，
  * 既保证界面永远有话说，又保留原始码方便「复制错误」定位。
  */
 export function errorText(code: string): string {
   if ((ERROR_CODES as readonly string[]).includes(code)) {
+    if (currentLanguage === 'en') {
+      return errorTextsEn[code as ErrorCode]
+    }
     return errorTexts[code as ErrorCode]
+  }
+  if (currentLanguage === 'en') {
+    return 'Unknown error (' + code + '). Please retry or restart the app.'
   }
   return '未知错误（' + code + '），请重试或重启应用'
 }
@@ -541,4 +574,9 @@ export function errorText(code: string): string {
 /** 仅测试与 i18n 覆盖用。 */
 export function setMessages(next: Record<string, string>): void {
   Object.assign(messages, next)
+}
+
+/** 仅测试用：导出所有已注册文案 key 与英文表，校验中英文全覆盖。 */
+export function registeredMessageKeys(): string[] {
+  return Object.keys(messages)
 }

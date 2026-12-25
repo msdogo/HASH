@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
-import { Cpu, FolderDown, FolderOpen, RotateCcw, Smartphone } from 'lucide-react'
+import { Cpu, FolderDown, FolderOpen, Globe, RotateCcw, Smartphone } from 'lucide-react'
 import type { AdbSource } from '@shared/types'
-import { errorText, t, tf } from '@shared/i18n'
+import { APP_LANGUAGES, DEFAULT_APP_LANGUAGE, errorText, t, tf, type AppLanguage } from '@shared/i18n'
 import { useSettingsStore } from '@/store/settingsStore'
 import {
   DEFAULT_MIRROR_MAX_FPS,
@@ -25,7 +25,7 @@ function sourceLabel(source: AdbSource): string {
   }
 }
 
-type SettingsSection = 'download' | 'mirror' | 'env'
+type SettingsSection = 'general' | 'download' | 'mirror' | 'env'
 
 export interface SettingsPageProps {
   initial?: {
@@ -47,12 +47,15 @@ export function SettingsPage(props: SettingsPageProps) {
   const setWindowScale = useSettingsStore((state) => state.setWindowScale)
   const setMirrorMaxSize = useSettingsStore((state) => state.setMirrorMaxSize)
   const setMirrorMaxFps = useSettingsStore((state) => state.setMirrorMaxFps)
+  const setLanguage = useSettingsStore((state) => state.setLanguage)
 
   const data = props.initial?.data === undefined ? storeData : props.initial.data
   const loading = props.initial?.loading === undefined ? storeLoading : props.initial.loading
   const error = props.initial?.error === undefined ? storeError : props.initial.error
 
-  const [activeSection, setActiveSection] = useState<SettingsSection>('download')
+  const [activeSection, setActiveSection] = useState<SettingsSection>('general')
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null)
+  const generalRef = useRef<HTMLDivElement | null>(null)
   const downloadRef = useRef<HTMLDivElement | null>(null)
   const mirrorRef = useRef<HTMLDivElement | null>(null)
   const envRef = useRef<HTMLDivElement | null>(null)
@@ -113,15 +116,34 @@ export function SettingsPage(props: SettingsPageProps) {
     }
   }
 
+  const [languageSaving, setLanguageSaving] = useState(false)
+  const language: AppLanguage = data?.language ?? DEFAULT_APP_LANGUAGE
+  const chooseLanguage = async (lang: AppLanguage): Promise<boolean> => {
+    setLanguageSaving(true)
+    try {
+      return await setLanguage(lang)
+    } finally {
+      setLanguageSaving(false)
+    }
+  }
+
   const jumpTo = (section: SettingsSection): void => {
     setActiveSection(section)
+    const container = scrollContainerRef.current
     const target =
-      section === 'download'
-        ? downloadRef.current
-        : section === 'mirror'
-          ? mirrorRef.current
-          : envRef.current
-    target?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+      section === 'general'
+        ? generalRef.current
+        : section === 'download'
+          ? downloadRef.current
+          : section === 'mirror'
+            ? mirrorRef.current
+            : envRef.current
+    if (container !== null && target !== null) {
+      const containerTop = container.getBoundingClientRect().top
+      const targetTop = target.getBoundingClientRect().top
+      const nextTop = container.scrollTop + (targetTop - containerTop) - 20
+      container.scrollTo({ top: Math.max(0, nextTop), behavior: 'smooth' })
+    }
   }
 
   const downloadDir = data?.downloadDir ?? ''
@@ -130,6 +152,7 @@ export function SettingsPage(props: SettingsPageProps) {
   const appVersion = data?.appVersion ?? ''
 
   const navItems: Array<{ id: SettingsSection; label: string; icon: React.ReactNode }> = [
+    { id: 'general', label: t('settings.group.general'), icon: <Globe className="h-3.5 w-3.5 shrink-0" aria-hidden="true" /> },
     { id: 'download', label: t('settings.group.download'), icon: <FolderDown className="h-3.5 w-3.5 shrink-0" aria-hidden="true" /> },
     { id: 'mirror', label: t('settings.group.mirror'), icon: <Smartphone className="h-3.5 w-3.5 shrink-0" aria-hidden="true" /> },
     { id: 'env', label: t('settings.group.env'), icon: <Cpu className="h-3.5 w-3.5 shrink-0" aria-hidden="true" /> },
@@ -181,7 +204,10 @@ export function SettingsPage(props: SettingsPageProps) {
       </aside>
 
       {/* 右侧内嵌圆角纯白画布（与主窗口 workspace-deck 同一硬件语言） */}
-      <div className="min-h-0 flex-1 overflow-y-auto rounded-[12px] border border-[#D8DDE1] bg-white px-6 py-5 shadow-[-1px_-1px_0_rgba(255,255,255,0.85),0_2px_10px_rgba(20,22,24,0.04)]">
+      <div
+        ref={scrollContainerRef}
+        className="min-h-0 flex-1 overflow-y-auto overscroll-contain rounded-[12px] border border-[#D8DDE1] bg-white px-6 py-5 shadow-[-1px_-1px_0_rgba(255,255,255,0.85),0_2px_10px_rgba(20,22,24,0.04)]"
+      >
         {error !== null && (
           <div className="mb-5 rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-600">
             {errorText(error)}
@@ -189,6 +215,21 @@ export function SettingsPage(props: SettingsPageProps) {
         )}
 
         <div className="space-y-7">
+          {/* 分组零：通用（界面语言） */}
+          <div ref={generalRef} className="scroll-mt-5">
+            <SectionHeading title={t('settings.group.general')} />
+            <div className="mt-1">
+              <LanguageRow
+                disabled={loading}
+                value={language}
+                saving={languageSaving}
+                onChoose={chooseLanguage}
+              />
+            </div>
+          </div>
+
+          <div className="h-px bg-[#E5E8EB]" />
+
           {/* 分组一：文件下载 */}
           <div ref={downloadRef} className="scroll-mt-5">
             <SectionHeading title={t('settings.group.download')} />
@@ -600,6 +641,55 @@ function MirrorFpsRow(props: {
                   data-testid={'settings-mirror-fps-input-' + String(fps)}
                 />
                 <span>{t('settings.mirrorFps.' + String(fps))}</span>
+              </label>
+            )
+          })}
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function LanguageRow(props: {
+  disabled: boolean
+  value: AppLanguage
+  saving: boolean
+  onChoose: (lang: AppLanguage) => Promise<boolean>
+}) {
+  const busy = props.disabled || props.saving
+  return (
+    <div className="py-4" data-testid="settings-language">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0 flex-1">
+          <div className="text-[13px] font-semibold text-[#141618]">{t('settings.language.title')}</div>
+          <p className="mt-1 text-xs leading-relaxed text-[#4E565E]">{t('settings.language.desc')}</p>
+        </div>
+        <div className="inline-flex shrink-0 items-center rounded-[9px] bg-[#EFF1F3] p-[3px]">
+          {APP_LANGUAGES.map((lang) => {
+            const active = props.value === lang
+            return (
+              <label
+                key={lang}
+                className={
+                  'cursor-pointer rounded-[7px] px-3 py-1 text-xs transition-colors duration-150 ' +
+                  (active
+                    ? 'bg-white font-semibold text-[#141618] shadow-[0_1px_3px_rgba(20,22,24,0.08),0_0_0_1px_rgba(20,22,24,0.06)]'
+                    : 'font-medium text-[#4E565E] hover:text-[#141618]') +
+                  (busy ? ' cursor-not-allowed opacity-50' : '')
+                }
+              >
+                <input
+                  type="radio"
+                  name="app-language"
+                  checked={active}
+                  disabled={busy}
+                  onChange={() => {
+                    void props.onChoose(lang)
+                  }}
+                  className="sr-only"
+                  data-testid={'settings-language-input-' + lang}
+                />
+                <span>{t('settings.language.' + lang)}</span>
               </label>
             )
           })}

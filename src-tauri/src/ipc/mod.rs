@@ -165,6 +165,12 @@ struct SetMirrorMaxFpsInput {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct SetLanguageInput {
+    language: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct GetDeviceCwdInput {
     serial: String,
 }
@@ -396,6 +402,33 @@ pub fn settings_set_mirror_max_fps(
             return IpcResult::err(E_UNKNOWN);
         };
         if let Err(code) = store.set_mirror_max_fps(input.max_fps) {
+            return IpcResult::err(code);
+        }
+    }
+    match state.settings_snapshot() {
+        Ok(snapshot) => {
+            state.emit_settings(&app, &snapshot);
+            IpcResult::ok(snapshot)
+        }
+        Err(code) => IpcResult::err(code),
+    }
+}
+
+#[tauri::command]
+pub fn settings_set_language(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    payload: Option<Value>,
+) -> IpcResult<SettingsData> {
+    let input: SetLanguageInput = match parse_payload(payload) {
+        Ok(v) => v,
+        Err(code) => return IpcResult::err(code),
+    };
+    {
+        let Ok(mut store) = state.settings.lock() else {
+            return IpcResult::err(E_UNKNOWN);
+        };
+        if let Err(code) = store.set_language(&input.language) {
             return IpcResult::err(code);
         }
     }
