@@ -1,6 +1,7 @@
 {
   "name": "adb-file-manager",
   "version": "1.0.1",
+  "license": "GPL-3.0-only",
   "private": true,
   "main": "dist-electron/main.js",
   "type": "module",

@@ -28,3 +28,8 @@ npm run tauri:build   # Build the application bundle
 npm test              # Run unit tests
 npx tsc -b --force    # TypeScript type check
 ```
+
+## License & Acknowledgements
+
+- Licensed under the [GNU General Public License v3.0 (GPL-3.0)](LICENSE).
+- Bundles [scrcpy](https://github.com/Genymobile/scrcpy) (Apache-2.0) and Android SDK Platform-Tools (`adb`, Apache-2.0).
