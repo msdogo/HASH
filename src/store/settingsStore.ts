@@ -1,6 +1,6 @@
 import { create } from 'zustand'
 import type { SettingsData } from '@shared/settings'
-import type { MirrorWindowScale } from '@shared/mirror'
+import type { MirrorMaxFps, MirrorMaxSize, MirrorWindowScale } from '@shared/mirror'
 
 /**
  * 设置状态（R2-2）。
@@ -46,6 +46,8 @@ interface SettingsState {
    * 已开着的投屏窗口不会当场变形 —— 新档位在下一次算尺寸时生效。
    */
   setWindowScale: (scale: MirrorWindowScale) => Promise<boolean>
+  setMirrorMaxSize: (maxSize: MirrorMaxSize) => Promise<boolean>
+  setMirrorMaxFps: (maxFps: MirrorMaxFps) => Promise<boolean>
 }
 
 /**
@@ -135,6 +137,26 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   },
   setWindowScale: async (scale) => {
     const result = await window.api.settings.setWindowScale({ scale })
+    if (!result.ok) {
+      set({ error: result.error })
+      return false
+    }
+    revision += 1
+    set({ data: result.data, error: null })
+    return true
+  },
+  setMirrorMaxSize: async (maxSize) => {
+    const result = await window.api.settings.setMirrorMaxSize({ maxSize })
+    if (!result.ok) {
+      set({ error: result.error })
+      return false
+    }
+    revision += 1
+    set({ data: result.data, error: null })
+    return true
+  },
+  setMirrorMaxFps: async (maxFps) => {
+    const result = await window.api.settings.setMirrorMaxFps({ maxFps })
     if (!result.ok) {
       set({ error: result.error })
       return false

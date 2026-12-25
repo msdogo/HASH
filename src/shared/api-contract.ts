@@ -283,6 +283,16 @@ export const SETTINGS_SET_WINDOW_SCALE_INPUT = z.object({
 })
 export type SettingsSetWindowScaleInput = z.infer<typeof SETTINGS_SET_WINDOW_SCALE_INPUT>
 
+export const SETTINGS_SET_MIRROR_MAX_SIZE_INPUT = z.object({
+  maxSize: z.union([z.literal(1080), z.literal(1440), z.literal(1920), z.literal(0)]),
+})
+export type SettingsSetMirrorMaxSizeInput = z.infer<typeof SETTINGS_SET_MIRROR_MAX_SIZE_INPUT>
+
+export const SETTINGS_SET_MIRROR_MAX_FPS_INPUT = z.object({
+  maxFps: z.union([z.literal(30), z.literal(60), z.literal(90), z.literal(120), z.literal(0)]),
+})
+export type SettingsSetMirrorMaxFpsInput = z.infer<typeof SETTINGS_SET_MIRROR_MAX_FPS_INPUT>
+
 /* ===== R9：按设备序列号记住上次停留的目录 ===== */
 
 /**
@@ -635,6 +645,10 @@ export interface DshApi {
      * 已经开着的窗口不会当场变形 —— 与 scrcpyArgs 同一条限制（尺寸在算的那一刻定死）。
      */
     setWindowScale(payload: SettingsSetWindowScaleInput): Promise<IpcResult<SettingsData>>
+    /** 写投屏分辨率长边上限（1080 / 1440 / 1920 / 0=原画）。 */
+    setMirrorMaxSize(payload: SettingsSetMirrorMaxSizeInput): Promise<IpcResult<SettingsData>>
+    /** 写投屏帧率上限（30 / 60 / 90 / 120 / 0=不限）。 */
+    setMirrorMaxFps(payload: SettingsSetMirrorMaxFpsInput): Promise<IpcResult<SettingsData>>
     /* ---- R9：按设备记住上次停留的目录 ---- */
     /**
      * 读某台设备上次停留的目录。

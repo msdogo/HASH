@@ -1,6 +1,6 @@
 [package]
 name = "hash"
-version = "1.0.0"
+version = "1.0.1"
 description = "HASH - Cross-platform ADB File Manager & Scrcpy Mirror"
 authors = ["msdogo"]
 edition = "2021"
@@ -18,11 +18,21 @@ serde_json = "1"
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-single-instance = "2"
-tokio = { version = "1", features = ["sync", "time", "process", "fs", "io-util", "macros"] }
+tokio = { version = "1", features = ["sync", "time", "process", "fs", "io-util", "macros", "net"] }
+
+[target.'cfg(not(windows))'.dependencies]
+tokio-tungstenite = "0.26"
+futures-util = "0.3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSGeometry"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
     "Win32_System_Threading",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",

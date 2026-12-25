@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { flushSync } from 'react-dom'
 import { MirrorSidebar } from './MirrorSidebar'
+import { MirrorStreamCanvas } from './MirrorStreamCanvas'
 import { errorText, t, tf } from '@shared/i18n'
 import { isDeviceKey, isDevicePowerAction, type DeviceKey, type DevicePowerAction } from '@shared/device-key'
 import type { MirrorDragFrame, MirrorEvent, MirrorSpinMotion } from '@shared/mirror'
@@ -40,6 +41,9 @@ export function MirrorWindow(props: MirrorWindowProps = {}) {
   const [rotating, setRotating] = useState(false)
   const [notice, setNotice] = useState('')
   const [ready, setReady] = useState(false)
+  const [streamUrl, setStreamUrl] = useState('')
+  const [streamSize, setStreamSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 })
+  const [streamHasFrame, setStreamHasFrame] = useState(false)
   const [dragFrame, setDragFrame] = useState('')
   const [frameMotion, setFrameMotion] = useState<MirrorDragFrame['motion']>()
   const [spin, setSpin] = useState<MirrorSpinMotion>()
@@ -52,6 +56,10 @@ export function MirrorWindow(props: MirrorWindowProps = {}) {
       }
       if (event.kind === 'started' && event.session.serial === serial) {
         setReady(true)
+        if (event.session.streamUrl) {
+          setStreamUrl(event.session.streamUrl)
+          setStreamSize(event.session.screen)
+        }
       }
     })
     return off
@@ -81,7 +89,14 @@ export function MirrorWindow(props: MirrorWindowProps = {}) {
       try {
         const listed = await window.api.mirror.list()
         if (!alive) return
-        if (listed.ok && listed.data.some((item) => item.serial === serial)) setReady(true)
+        const found = listed.ok ? listed.data.find((item) => item.serial === serial) : undefined
+        if (found) {
+          setReady(true)
+          if (found.streamUrl) {
+            setStreamUrl(found.streamUrl)
+            setStreamSize(found.screen)
+          }
+        }
       } catch {
         // Ignore session list read failure
       }
@@ -180,6 +195,33 @@ export function MirrorWindow(props: MirrorWindowProps = {}) {
 
       <div className="flex min-h-0 flex-1">
         <div className="relative min-w-0 flex-1 overflow-hidden bg-neutral-900">
+          {streamUrl !== '' && (
+            <MirrorStreamCanvas
+              streamUrl={streamUrl}
+              initialWidth={streamSize.width}
+              initialHeight={streamSize.height}
+              rotating={rotating}
+              onFirstFrame={() => setStreamHasFrame(true)}
+              onError={(msg) => setNotice(msg)}
+            />
+          )}
+          {/* Windows 原生子窗口模式下的固定深空灰磨砂玻璃旋转过渡蒙版（与 macOS 保持一致） */}
+          {streamUrl === '' && (
+            <div
+              aria-hidden="true"
+              className={
+                'pointer-events-none absolute inset-0 z-20 transition-opacity duration-300 ease-out ' +
+                (rotating ? 'opacity-100' : 'opacity-0')
+              }
+              style={{
+                background:
+                  'radial-gradient(120% 90% at 20% 10%, rgba(255,255,255,0.11) 0%, rgba(255,255,255,0.03) 42%, rgba(16,19,24,0.92) 100%), linear-gradient(145deg, rgba(32,37,45,0.94), rgba(18,21,26,0.96))',
+                backdropFilter: 'blur(20px) saturate(140%)',
+                WebkitBackdropFilter: 'blur(20px) saturate(140%)',
+                boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.10)',
+              }}
+            />
+          )}
           {dragFrame !== '' && (frameMotion === 'still' || frameMotion === 'spin') && (
             <img
               src={dragFrame}
@@ -213,8 +255,8 @@ export function MirrorWindow(props: MirrorWindowProps = {}) {
               className="mirror-frame-sharp pointer-events-none absolute inset-0 h-full w-full object-contain"
             />
           )}
-          {dragFrame === '' && (
-            <p className="absolute inset-x-0 top-1/2 -translate-y-1/2 px-6 text-center text-xs leading-relaxed text-neutral-400">
+          {dragFrame === '' && !streamHasFrame && !rotating && (
+            <p className="pointer-events-none absolute inset-x-0 top-1/2 -translate-y-1/2 px-6 text-center text-xs leading-relaxed text-neutral-400">
               {notice !== '' ? notice : ready ? t('mirror.waiting') : t('mirror.opening')}
             </p>
           )}

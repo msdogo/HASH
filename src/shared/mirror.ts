@@ -179,6 +179,16 @@ export const SCRCPY_KEYBOARD_MODE = 'uhid'
  */
 export const MAX_SIZE_OPTIONS = [720, 1024, 1280, 1920] as const
 
+/** 设置页可选的投屏分辨率上限（长边 px；0 = 原画不缩放）。 */
+export const MIRROR_MAX_SIZE_OPTIONS = [1080, 1440, 1920, 0] as const
+export type MirrorMaxSize = (typeof MIRROR_MAX_SIZE_OPTIONS)[number]
+export const DEFAULT_MIRROR_MAX_SIZE: MirrorMaxSize = 1920
+
+/** 设置页可选的投屏帧率上限（FPS；0 = 不限，跟随设备刷新率）。 */
+export const MIRROR_MAX_FPS_OPTIONS = [30, 60, 90, 120, 0] as const
+export type MirrorMaxFps = (typeof MIRROR_MAX_FPS_OPTIONS)[number]
+export const DEFAULT_MIRROR_MAX_FPS: MirrorMaxFps = 60
+
 /**
  * 一台设备的投屏会话。
  *
@@ -205,6 +215,8 @@ export interface MirrorSession {
    * 探测失败时是 DEFAULT_SCREEN —— 那种情况下退化成旧行为，不影响功能。
    */
   screen: ScreenSize
+  /** macOS / Linux 嵌入式投屏的本地 WebSocket 视频与控制流地址（Windows 为 undefined）。 */
+  streamUrl?: string
 }
 
 /** 会话变化事件（主进程 → 渲染层）。 */

@@ -108,6 +108,10 @@ export interface SettingsData {
    * 与 scrcpyArgs / clipboardCtrlShortcuts 同一条限制）。
    */
   windowScale: MirrorWindowScale
+  /** 投屏分辨率长边上限（px；0 = 原画不缩放；默认 1920）。 */
+  mirrorMaxSize?: number
+  /** 投屏帧率上限（FPS；0 = 不限；默认 60）。 */
+  mirrorMaxFps?: number
 }
 
 /* ============ 绝对路径判定（shared 不能 import node:path） ============ */

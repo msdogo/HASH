@@ -18,6 +18,10 @@ pub const SETTINGS_FILE_NAME: &str = "settings.json";
 pub const DEFAULT_SCRCPY_ARGS: &str = "--no-mouse-hover";
 pub const DEFAULT_CLIPBOARD_CTRL_SHORTCUTS: bool = true;
 pub const DEFAULT_MIRROR_WINDOW_SCALE: MirrorWindowScale = MirrorWindowScale::Medium;
+pub const DEFAULT_MIRROR_MAX_SIZE: u32 = 1920;
+pub const DEFAULT_MIRROR_MAX_FPS: u32 = 60;
+pub const ALLOWED_MIRROR_MAX_SIZES: &[u32] = &[1080, 1440, 1920, 0];
+pub const ALLOWED_MIRROR_MAX_FPS: &[u32] = &[30, 60, 90, 120, 0];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -75,6 +79,8 @@ pub struct SettingsData {
     pub default_scrcpy_args: String,
     pub clipboard_ctrl_shortcuts: bool,
     pub window_scale: MirrorWindowScale,
+    pub mirror_max_size: u32,
+    pub mirror_max_fps: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -262,6 +268,40 @@ impl SettingsStore {
         Ok(scale)
     }
 
+    pub fn get_mirror_max_size(&self) -> u32 {
+        match self.raw.get("mirrorMaxSize").and_then(Value::as_u64) {
+            Some(v) if ALLOWED_MIRROR_MAX_SIZES.contains(&(v as u32)) => v as u32,
+            _ => DEFAULT_MIRROR_MAX_SIZE,
+        }
+    }
+
+    pub fn set_mirror_max_size(&mut self, max_size: u32) -> Result<u32, &'static str> {
+        if !ALLOWED_MIRROR_MAX_SIZES.contains(&max_size) {
+            return Err(crate::error::E_BAD_ARGS);
+        }
+        self.raw
+            .insert("mirrorMaxSize".into(), Value::Number(max_size.into()));
+        self.persist()?;
+        Ok(max_size)
+    }
+
+    pub fn get_mirror_max_fps(&self) -> u32 {
+        match self.raw.get("mirrorMaxFps").and_then(Value::as_u64) {
+            Some(v) if ALLOWED_MIRROR_MAX_FPS.contains(&(v as u32)) => v as u32,
+            _ => DEFAULT_MIRROR_MAX_FPS,
+        }
+    }
+
+    pub fn set_mirror_max_fps(&mut self, max_fps: u32) -> Result<u32, &'static str> {
+        if !ALLOWED_MIRROR_MAX_FPS.contains(&max_fps) {
+            return Err(crate::error::E_BAD_ARGS);
+        }
+        self.raw
+            .insert("mirrorMaxFps".into(), Value::Number(max_fps.into()));
+        self.persist()?;
+        Ok(max_fps)
+    }
+
     #[allow(dead_code)]
     pub fn get_mirror_size(
         &self,
@@ -342,6 +382,8 @@ impl SettingsStore {
             default_scrcpy_args: self.get_default_scrcpy_args().to_string(),
             clipboard_ctrl_shortcuts: self.get_clipboard_ctrl_shortcuts(),
             window_scale: self.get_window_scale(),
+            mirror_max_size: self.get_mirror_max_size(),
+            mirror_max_fps: self.get_mirror_max_fps(),
         }
     }
 
@@ -455,6 +497,17 @@ mod tests {
         assert_eq!(store2.get_download_dir(), cfg.default_download_dir);
         assert_eq!(store2.get_window_scale(), MirrorWindowScale::Medium);
         assert!(store2.get_clipboard_ctrl_shortcuts());
+        assert_eq!(store2.get_mirror_max_size(), DEFAULT_MIRROR_MAX_SIZE);
+        assert_eq!(store2.get_mirror_max_fps(), DEFAULT_MIRROR_MAX_FPS);
+
+        let mut store3 = store2;
+        assert_eq!(store3.set_mirror_max_size(0), Ok(0));
+        assert_eq!(store3.set_mirror_max_fps(120), Ok(120));
+        assert!(store3.set_mirror_max_size(999).is_err());
+        assert!(store3.set_mirror_max_fps(75).is_err());
+        let reloaded = SettingsStore::open(cfg);
+        assert_eq!(reloaded.get_mirror_max_size(), 0);
+        assert_eq!(reloaded.get_mirror_max_fps(), 120);
     }
 
     #[test]

@@ -3,7 +3,17 @@ import { Cpu, FolderDown, FolderOpen, RotateCcw, Smartphone } from 'lucide-react
 import type { AdbSource } from '@shared/types'
 import { errorText, t, tf } from '@shared/i18n'
 import { useSettingsStore } from '@/store/settingsStore'
-import { MIRROR_WINDOW_SCALES, SCRCPY_RESERVED_DISPLAY, type MirrorWindowScale } from '@shared/mirror'
+import {
+  DEFAULT_MIRROR_MAX_FPS,
+  DEFAULT_MIRROR_MAX_SIZE,
+  MIRROR_MAX_FPS_OPTIONS,
+  MIRROR_MAX_SIZE_OPTIONS,
+  MIRROR_WINDOW_SCALES,
+  SCRCPY_RESERVED_DISPLAY,
+  type MirrorMaxFps,
+  type MirrorMaxSize,
+  type MirrorWindowScale,
+} from '@shared/mirror'
 
 function sourceLabel(source: AdbSource): string {
   switch (source) {
@@ -35,6 +45,8 @@ export function SettingsPage(props: SettingsPageProps) {
   const setScrcpyArgs = useSettingsStore((state) => state.setScrcpyArgs)
   const setClipboardCtrlShortcuts = useSettingsStore((state) => state.setClipboardCtrlShortcuts)
   const setWindowScale = useSettingsStore((state) => state.setWindowScale)
+  const setMirrorMaxSize = useSettingsStore((state) => state.setMirrorMaxSize)
+  const setMirrorMaxFps = useSettingsStore((state) => state.setMirrorMaxFps)
 
   const data = props.initial?.data === undefined ? storeData : props.initial.data
   const loading = props.initial?.loading === undefined ? storeLoading : props.initial.loading
@@ -76,6 +88,28 @@ export function SettingsPage(props: SettingsPageProps) {
       return await setWindowScale(scale)
     } finally {
       setWindowScaleSaving(false)
+    }
+  }
+
+  const [resolutionSaving, setResolutionSaving] = useState(false)
+  const mirrorMaxSize = (data?.mirrorMaxSize ?? DEFAULT_MIRROR_MAX_SIZE) as MirrorMaxSize
+  const chooseMirrorMaxSize = async (maxSize: MirrorMaxSize): Promise<boolean> => {
+    setResolutionSaving(true)
+    try {
+      return await setMirrorMaxSize(maxSize)
+    } finally {
+      setResolutionSaving(false)
+    }
+  }
+
+  const [fpsSaving, setFpsSaving] = useState(false)
+  const mirrorMaxFps = (data?.mirrorMaxFps ?? DEFAULT_MIRROR_MAX_FPS) as MirrorMaxFps
+  const chooseMirrorMaxFps = async (maxFps: MirrorMaxFps): Promise<boolean> => {
+    setFpsSaving(true)
+    try {
+      return await setMirrorMaxFps(maxFps)
+    } finally {
+      setFpsSaving(false)
     }
   }
 
@@ -215,6 +249,18 @@ export function SettingsPage(props: SettingsPageProps) {
                 value={windowScale}
                 saving={windowScaleSaving}
                 onChoose={chooseWindowScale}
+              />
+              <MirrorResolutionRow
+                disabled={loading}
+                value={mirrorMaxSize}
+                saving={resolutionSaving}
+                onChoose={chooseMirrorMaxSize}
+              />
+              <MirrorFpsRow
+                disabled={loading}
+                value={mirrorMaxFps}
+                saving={fpsSaving}
+                onChoose={chooseMirrorMaxFps}
               />
               <ClipboardRow
                 disabled={loading}
@@ -456,6 +502,104 @@ function WindowScaleRow(props: {
                   data-testid={'settings-window-scale-input-' + scale}
                 />
                 <span>{t('settings.windowScale.' + scale)}</span>
+              </label>
+            )
+          })}
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function MirrorResolutionRow(props: {
+  disabled: boolean
+  value: MirrorMaxSize
+  saving: boolean
+  onChoose: (size: MirrorMaxSize) => Promise<boolean>
+}) {
+  const busy = props.disabled || props.saving
+  return (
+    <div className="py-4" data-testid="settings-mirror-resolution">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0 flex-1">
+          <div className="text-[13px] font-semibold text-[#141618]">{t('settings.mirrorResolution.title')}</div>
+          <p className="mt-1 text-xs leading-relaxed text-[#4E565E]">{t('settings.mirrorResolution.desc')}</p>
+        </div>
+        <div className="inline-flex shrink-0 items-center rounded-[9px] bg-[#EFF1F3] p-[3px]">
+          {MIRROR_MAX_SIZE_OPTIONS.map((size) => {
+            const active = props.value === size
+            return (
+              <label
+                key={size}
+                className={
+                  'cursor-pointer rounded-[7px] px-2.5 py-1 text-xs transition-colors duration-150 ' +
+                  (active
+                    ? 'bg-white font-semibold text-[#141618] shadow-[0_1px_3px_rgba(20,22,24,0.08),0_0_0_1px_rgba(20,22,24,0.06)]'
+                    : 'font-medium text-[#4E565E] hover:text-[#141618]') +
+                  (busy ? ' cursor-not-allowed opacity-50' : '')
+                }
+              >
+                <input
+                  type="radio"
+                  name="mirror-max-size"
+                  checked={active}
+                  disabled={busy}
+                  onChange={() => {
+                    void props.onChoose(size)
+                  }}
+                  className="sr-only"
+                  data-testid={'settings-mirror-resolution-input-' + String(size)}
+                />
+                <span>{t('settings.mirrorResolution.' + String(size))}</span>
+              </label>
+            )
+          })}
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function MirrorFpsRow(props: {
+  disabled: boolean
+  value: MirrorMaxFps
+  saving: boolean
+  onChoose: (fps: MirrorMaxFps) => Promise<boolean>
+}) {
+  const busy = props.disabled || props.saving
+  return (
+    <div className="py-4" data-testid="settings-mirror-fps">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0 flex-1">
+          <div className="text-[13px] font-semibold text-[#141618]">{t('settings.mirrorFps.title')}</div>
+          <p className="mt-1 text-xs leading-relaxed text-[#4E565E]">{t('settings.mirrorFps.desc')}</p>
+        </div>
+        <div className="inline-flex shrink-0 items-center rounded-[9px] bg-[#EFF1F3] p-[3px]">
+          {MIRROR_MAX_FPS_OPTIONS.map((fps) => {
+            const active = props.value === fps
+            return (
+              <label
+                key={fps}
+                className={
+                  'cursor-pointer rounded-[7px] px-2.5 py-1 text-xs transition-colors duration-150 ' +
+                  (active
+                    ? 'bg-white font-semibold text-[#141618] shadow-[0_1px_3px_rgba(20,22,24,0.08),0_0_0_1px_rgba(20,22,24,0.06)]'
+                    : 'font-medium text-[#4E565E] hover:text-[#141618]') +
+                  (busy ? ' cursor-not-allowed opacity-50' : '')
+                }
+              >
+                <input
+                  type="radio"
+                  name="mirror-max-fps"
+                  checked={active}
+                  disabled={busy}
+                  onChange={() => {
+                    void props.onChoose(fps)
+                  }}
+                  className="sr-only"
+                  data-testid={'settings-mirror-fps-input-' + String(fps)}
+                />
+                <span>{t('settings.mirrorFps.' + String(fps))}</span>
               </label>
             )
           })}

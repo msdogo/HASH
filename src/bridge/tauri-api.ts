@@ -33,6 +33,8 @@ import type {
   SettingsSetClipboardShortcutsInput,
   SettingsSetDeviceCwdInput,
   SettingsSetDownloadDirInput,
+  SettingsSetMirrorMaxFpsInput,
+  SettingsSetMirrorMaxSizeInput,
   SettingsSetScrcpyArgsInput,
   SettingsSetWindowScaleInput,
   TransferEnqueueInput,
@@ -80,6 +82,8 @@ export const TAURI_CMD = {
   SETTINGS_SET_SCRCPY_ARGS: 'settings_set_scrcpy_args',
   SETTINGS_SET_CLIPBOARD_SHORTCUTS: 'settings_set_clipboard_shortcuts',
   SETTINGS_SET_WINDOW_SCALE: 'settings_set_window_scale',
+  SETTINGS_SET_MIRROR_MAX_SIZE: 'settings_set_mirror_max_size',
+  SETTINGS_SET_MIRROR_MAX_FPS: 'settings_set_mirror_max_fps',
   SETTINGS_GET_DEVICE_CWD: 'settings_get_device_cwd',
   SETTINGS_SET_DEVICE_CWD: 'settings_set_device_cwd',
 
@@ -262,6 +266,10 @@ export function buildTauriApi(deps: TauriBridgeDeps): DshApi {
         safeInvoke<SettingsData>(deps, TAURI_CMD.SETTINGS_SET_CLIPBOARD_SHORTCUTS, payload),
       setWindowScale: (payload: SettingsSetWindowScaleInput): Promise<IpcResult<SettingsData>> =>
         safeInvoke<SettingsData>(deps, TAURI_CMD.SETTINGS_SET_WINDOW_SCALE, payload),
+      setMirrorMaxSize: (payload: SettingsSetMirrorMaxSizeInput): Promise<IpcResult<SettingsData>> =>
+        safeInvoke<SettingsData>(deps, TAURI_CMD.SETTINGS_SET_MIRROR_MAX_SIZE, payload),
+      setMirrorMaxFps: (payload: SettingsSetMirrorMaxFpsInput): Promise<IpcResult<SettingsData>> =>
+        safeInvoke<SettingsData>(deps, TAURI_CMD.SETTINGS_SET_MIRROR_MAX_FPS, payload),
       getDeviceCwd: (payload: SettingsGetDeviceCwdInput): Promise<IpcResult<string>> =>
         safeInvoke<string>(deps, TAURI_CMD.SETTINGS_GET_DEVICE_CWD, payload),
       setDeviceCwd: (payload: SettingsSetDeviceCwdInput): Promise<IpcResult<void>> =>

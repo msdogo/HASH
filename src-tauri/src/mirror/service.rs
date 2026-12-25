@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+#[cfg(target_os = "windows")]
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,20 +18,25 @@ use tauri::{
     AppHandle, Emitter, LogicalSize, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
 use tokio::io::AsyncReadExt;
+#[cfg(target_os = "windows")]
 use tokio::process::Command;
 use tokio::sync::watch;
 
 use crate::adb::binary::AdbState;
+#[cfg(target_os = "windows")]
 use crate::adb::client::configure_background_command;
 use crate::capture::service::sanitize_serial;
 use crate::device::{screen_of, ScreenSize};
 use crate::devices::manager::now_ms;
 use crate::devices::{DeviceManager, DeviceSession, DeviceStatus};
-use crate::error::{E_ADB_NOT_FOUND, E_MIRROR_START_FAILED, E_NO_SERIAL};
+#[cfg(target_os = "windows")]
+use crate::error::E_MIRROR_START_FAILED;
+use crate::error::{E_ADB_NOT_FOUND, E_NO_SERIAL};
+#[cfg(target_os = "windows")]
+use crate::mirror::args::{build_scrcpy_args, parse_scrcpy_extra_args, ScrcpyArgsConfig};
 use crate::mirror::args::{
-    build_scrcpy_args, classify_scrcpy_failure, make_token, mirror_title_of,
-    parse_scrcpy_extra_args, reset_content_size, scale_ratio, video_size_for, window_fit_size,
-    ScrcpyArgsConfig, DEFAULT_MAX_SIZE, DEFAULT_WINDOW_MAX_HEIGHT,
+    classify_scrcpy_failure, make_token, mirror_title_of, reset_content_size, scale_ratio,
+    video_size_for, window_fit_size, DEFAULT_MAX_SIZE, DEFAULT_WINDOW_MAX_HEIGHT,
 };
 use crate::mirror::binary::locate_scrcpy;
 use crate::settings::store::{MirrorOrientation, MirrorWindowSize};
@@ -41,6 +47,10 @@ use crate::window::manager::attach_maximize_listener;
 use crate::mirror::args::{available_rect, fit_rect, SCRCPY_WINDOW_PREFIX};
 #[cfg(target_os = "windows")]
 use crate::mirror::embed_win;
+#[cfg(target_os = "macos")]
+use crate::mirror::aspect_mac;
+#[cfg(not(target_os = "windows"))]
+use crate::mirror::stream_mac;
 
 pub const EVENT_MIRROR_CHANGED: &str = "mirror:changed";
 
@@ -55,6 +65,8 @@ pub struct MirrorSession {
     pub version: String,
     pub title: String,
     pub screen: ScreenSize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -153,7 +165,7 @@ impl MirrorService {
         let token = make_token(serial, started_at);
         let title = mirror_title_of(serial, device.model.as_deref());
 
-        let (raw_extra, clipboard_ctrl, win_scale, saved_size) = {
+        let (raw_extra, clipboard_ctrl, win_scale, saved_size, mirror_max_size, mirror_max_fps) = {
             let guard = self.settings.lock().ok();
             let orientation = if screen.is_portrait() {
                 MirrorOrientation::Portrait
@@ -166,41 +178,96 @@ impl MirrorService {
                     s.get_clipboard_ctrl_shortcuts(),
                     s.get_window_scale(),
                     s.get_mirror_size(serial, orientation),
+                    s.get_mirror_max_size(),
+                    s.get_mirror_max_fps(),
                 ),
                 None => (
                     String::new(),
                     true,
                     crate::settings::MirrorWindowScale::Medium,
                     None,
+                    DEFAULT_MAX_SIZE,
+                    60,
                 ),
             }
         };
 
-        let (extra_args, _) = parse_scrcpy_extra_args(&raw_extra);
-        let embedded = cfg!(target_os = "windows");
-        let argv = build_scrcpy_args(&ScrcpyArgsConfig {
-            serial,
-            token: &token,
-            display_title: &title,
-            max_size: DEFAULT_MAX_SIZE,
-            clipboard_ctrl_shortcuts: clipboard_ctrl,
-            extra_args: &extra_args,
-            embedded,
-        });
+        let window_label = format!("mirror-{}", sanitize_serial(serial));
+        let video_initial = video_size_for(screen, mirror_max_size);
+        let video_size = Arc::new(Mutex::new(video_initial));
+        let child_hwnd = Arc::new(AtomicIsize::new(0));
+        let rotation_armed = Arc::new(AtomicBool::new(false));
+        let programmatic_resize_until = Arc::new(AtomicU64::new(now_ms() + 1_200));
+        let (stop_tx, mut stop_rx) = watch::channel(false);
 
-        let mut cmd = Command::new(&located.path);
-        cmd.args(&argv)
-            .env("ADB", &adb)
-            .env("SDL_MOUSE_TOUCH_EVENTS", "0")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        configure_background_command(&mut cmd);
+        #[cfg(target_os = "windows")]
+        let (mut child, pid, mut stderr_pipe, stream_url, adb_forward_port) = {
+            let (mut extra_args, _) = parse_scrcpy_extra_args(&raw_extra);
+            let has_max_fps = extra_args
+                .iter()
+                .any(|a| a == "--max-fps" || a.starts_with("--max-fps="));
+            if mirror_max_fps > 0 && !has_max_fps {
+                extra_args.push(format!("--max-fps={}", mirror_max_fps));
+            }
+            let argv = build_scrcpy_args(&ScrcpyArgsConfig {
+                serial,
+                token: &token,
+                display_title: &title,
+                max_size: mirror_max_size,
+                clipboard_ctrl_shortcuts: clipboard_ctrl,
+                extra_args: &extra_args,
+                embedded: true,
+            });
 
-        let mut child = cmd.spawn().map_err(|_| E_MIRROR_START_FAILED)?;
-        let pid = child.id();
-        let mut stderr_pipe = child.stderr.take();
+            let mut cmd = Command::new(&located.path);
+            cmd.args(&argv)
+                .env("ADB", &adb)
+                .env("SDL_MOUSE_TOUCH_EVENTS", "0")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            configure_background_command(&mut cmd);
+
+            let mut child = cmd.spawn().map_err(|_| E_MIRROR_START_FAILED)?;
+            let pid = child.id();
+            let stderr_pipe = child.stderr.take();
+            (child, pid, stderr_pipe, None::<String>, None::<u16>)
+        };
+
+        #[cfg(not(target_os = "windows"))]
+        let (mut child, pid, mut stderr_pipe, stream_url, adb_forward_port, mac_size_rx) = {
+            let _ = (&raw_extra, clipboard_ctrl);
+            let server_path = stream_mac::locate_scrcpy_server(&located.path, &self.resource_dirs)?;
+            let (size_tx, size_rx) = tokio::sync::mpsc::unbounded_channel();
+            let handle = stream_mac::start_mac_stream(
+                stream_mac::MacStreamConfig {
+                    adb_path: adb.clone(),
+                    serial: serial.to_string(),
+                    server_path,
+                    server_version: located.version.clone(),
+                    max_size: mirror_max_size,
+                    max_fps: mirror_max_fps,
+                    ws_token: token.clone(),
+                },
+                started_at,
+                stop_rx.clone(),
+                Arc::clone(&video_size),
+                size_tx,
+            )
+            .await?;
+            let mut child = handle.child;
+            let pid = child.id();
+            let stderr_pipe = child.stderr.take();
+            (
+                child,
+                pid,
+                stderr_pipe,
+                Some(handle.ws_url),
+                Some(handle.adb_forward_port),
+                size_rx,
+            )
+        };
 
         let session = MirrorSession {
             serial: serial.to_string(),
@@ -211,15 +278,8 @@ impl MirrorService {
             version: located.version.clone(),
             title: title.clone(),
             screen,
+            stream_url,
         };
-
-        let window_label = format!("mirror-{}", sanitize_serial(serial));
-        let video_initial = video_size_for(screen, DEFAULT_MAX_SIZE);
-        let video_size = Arc::new(Mutex::new(video_initial));
-        let child_hwnd = Arc::new(AtomicIsize::new(0));
-        let rotation_armed = Arc::new(AtomicBool::new(false));
-        let programmatic_resize_until = Arc::new(AtomicU64::new(now_ms() + 1_200));
-        let (stop_tx, mut stop_rx) = watch::channel(false);
 
         // 先打开 Tauri 投屏窗口（Windows = 宿主嵌入窗口；macOS = 侧边独立控制面板）
         self.open_mirror_window(
@@ -385,11 +445,53 @@ impl MirrorService {
             });
         }
 
+        // macOS / Linux 下直接监听 scrcpy-server 带内旋转元数据（零延迟同步窗口形变），并保留 1.5s 兜底轮询
+        #[cfg(not(target_os = "windows"))]
+        {
+            let svc_rot = Arc::clone(self);
+            let serial_rot = serial.to_string();
+            let adb_rot = adb.clone();
+            let rotation_rot = Arc::clone(&rotation_armed);
+            let mut stop_rot = stop_rx.clone();
+            let mut size_rx = mac_size_rx;
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::select! {
+                        res = stop_rot.changed() => {
+                            if res.is_err() || *stop_rot.borrow() {
+                                break;
+                            }
+                        }
+                        maybe_sz = size_rx.recv() => {
+                            let Some(new_sz) = maybe_sz else { break };
+                            svc_rot.apply_rotated_screen(&serial_rot, new_sz).await;
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(1_500)) => {
+                            if !rotation_rot.load(Ordering::Relaxed) {
+                                let cur_portrait = {
+                                    let guard = svc_rot.sessions.lock().await;
+                                    match guard.get(&serial_rot) {
+                                        Some(a) => a.session.screen.is_portrait(),
+                                        None => break,
+                                    }
+                                };
+                                let probed = screen_of(&serial_rot, &adb_rot).await;
+                                if probed.is_portrait() != cur_portrait {
+                                    svc_rot.apply_rotated_screen(&serial_rot, probed).await;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
         // 后台监控 scrcpy 子进程生命周期与 stderr
         let svc = Arc::clone(self);
         let serial_watch = serial.to_string();
         let label_watch = window_label.clone();
         let hwnd_watch = Arc::clone(&child_hwnd);
+        let adb_watch = adb.clone();
         tauri::async_runtime::spawn(async move {
             let stderr_task = tokio::spawn(async move {
                 let mut tail = Vec::new();
@@ -438,7 +540,14 @@ impl MirrorService {
                 }
             }
             #[cfg(not(target_os = "windows"))]
-            let _ = hwnd_watch;
+            {
+                let _ = hwnd_watch;
+                if let Some(port) = adb_forward_port {
+                    stream_mac::remove_adb_forward(&adb_watch, &serial_watch, port).await;
+                }
+            }
+            #[cfg(target_os = "windows")]
+            let _ = (&adb_watch, adb_forward_port);
 
             // 若仍存在会话（非主动 stop），则清理并通知前端
             let was_active = {
@@ -542,14 +651,47 @@ impl MirrorService {
     }
 
     pub async fn prepare_rotation(&self, serial: &str) {
-        let guard = self.sessions.lock().await;
-        if let Some(active) = guard.get(serial) {
-            active.rotation_armed.store(true, Ordering::SeqCst);
-            #[cfg(target_os = "windows")]
-            {
-                let h = active.child_hwnd.load(Ordering::SeqCst);
-                if h != 0 {
-                    embed_win::set_child_visible(h, false);
+        let current_info = {
+            let guard = self.sessions.lock().await;
+            guard.get(serial).map(|active| {
+                active.rotation_armed.store(true, Ordering::SeqCst);
+                #[cfg(target_os = "windows")]
+                {
+                    let h = active.child_hwnd.load(Ordering::SeqCst);
+                    if h != 0 {
+                        embed_win::set_child_visible(h, false);
+                    }
+                }
+                (active.window_label.clone(), active.session.screen.is_portrait())
+            })
+        };
+
+        // 旋转前先持久化当前朝向的窗口尺寸，确保来回切换时完整记住上一次横/竖屏宽高
+        if let Some((label, was_portrait)) = current_info {
+            if let Some(win) = self.app.get_webview_window(&label) {
+                if !win.is_maximized().unwrap_or(false) {
+                    if let Ok(phys) = win.inner_size() {
+                        let scale = win.scale_factor().unwrap_or(1.0);
+                        let dip_w = (phys.width as f64 / scale).round() as u32;
+                        let dip_h = (phys.height as f64 / scale).round() as u32;
+                        if dip_w > 0 && dip_h > 0 {
+                            let orient = if was_portrait {
+                                MirrorOrientation::Portrait
+                            } else {
+                                MirrorOrientation::Landscape
+                            };
+                            if let Ok(mut store) = self.settings.lock() {
+                                store.set_mirror_size(
+                                    serial,
+                                    orient,
+                                    MirrorWindowSize {
+                                        width: dip_w,
+                                        height: dip_h,
+                                    },
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -569,15 +711,60 @@ impl MirrorService {
         }
     }
 
-    /// 旋转完成后根据新屏幕尺寸更新嵌入窗口比例并恢复可见。
+    /// 旋转完成后根据新屏幕尺寸更新嵌入窗口比例并恢复可见（优先恢复该朝向上一次持久化的宽高）。
     pub async fn apply_rotated_screen(&self, serial: &str, new_screen: ScreenSize) {
         let info = {
             let mut guard = self.sessions.lock().await;
             let Some(active) = guard.get_mut(serial) else {
                 return;
             };
+            let prev_portrait = active.session.screen.is_portrait();
+            // 已经由带内旋转事件完成同方向切换时，跳过 device_rotate 延迟返回后的重复形变
+            if prev_portrait == new_screen.is_portrait() {
+                active.rotation_armed.store(false, Ordering::SeqCst);
+                return;
+            }
+            let label_for_save = active.window_label.clone();
+
+            // 若是设备自动旋转（未经过 prepare_rotation），切换前也先保存旧朝向当前尺寸
+            if prev_portrait != new_screen.is_portrait() {
+                if let Some(win) = self.app.get_webview_window(&label_for_save) {
+                    if !win.is_maximized().unwrap_or(false)
+                        && now_ms() >= active.programmatic_resize_until.load(Ordering::Relaxed)
+                    {
+                        if let Ok(phys) = win.inner_size() {
+                            let scale = win.scale_factor().unwrap_or(1.0);
+                            let dip_w = (phys.width as f64 / scale).round() as u32;
+                            let dip_h = (phys.height as f64 / scale).round() as u32;
+                            if dip_w > 0 && dip_h > 0 {
+                                let prev_orient = if prev_portrait {
+                                    MirrorOrientation::Portrait
+                                } else {
+                                    MirrorOrientation::Landscape
+                                };
+                                if let Ok(mut store) = self.settings.lock() {
+                                    store.set_mirror_size(
+                                        serial,
+                                        prev_orient,
+                                        MirrorWindowSize {
+                                            width: dip_w,
+                                            height: dip_h,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             active.session.screen = new_screen;
-            let next_video = video_size_for(new_screen, DEFAULT_MAX_SIZE);
+            let configured_max_size = self
+                .settings
+                .lock()
+                .map(|s| s.get_mirror_max_size())
+                .unwrap_or(DEFAULT_MAX_SIZE);
+            let next_video = video_size_for(new_screen, configured_max_size);
             if let Ok(mut vs) = active.video_size.lock() {
                 *vs = next_video;
             }
@@ -594,44 +781,47 @@ impl MirrorService {
         if let Some(win) = self.app.get_webview_window(&label) {
             let scale = win.scale_factor().unwrap_or(1.0);
             let max_h = monitor_max_height(&win, scale);
-            let win_scale = self
-                .settings
-                .lock()
-                .map(|s| s.get_window_scale())
-                .unwrap_or(crate::settings::MirrorWindowScale::Medium);
-            let (w, h) = window_fit_size(
-                next_video.width,
-                next_video.height,
-                scale,
-                max_h,
-                scale_ratio(win_scale),
-            );
-            prog_resize.store(now_ms() + 800, Ordering::SeqCst);
-            let _ = win.set_size(LogicalSize::new(w as f64, h as f64));
+            let next_orientation = if new_screen.is_portrait() {
+                MirrorOrientation::Portrait
+            } else {
+                MirrorOrientation::Landscape
+            };
+            let (win_scale, saved_size) = match self.settings.lock() {
+                Ok(s) => (
+                    s.get_window_scale(),
+                    s.get_mirror_size(serial, next_orientation),
+                ),
+                Err(_) => (crate::settings::MirrorWindowScale::Medium, None),
+            };
+            let (w, h) = match saved_size {
+                Some(sz) => (sz.width, sz.height),
+                None => window_fit_size(
+                    next_video.width,
+                    next_video.height,
+                    scale,
+                    max_h,
+                    scale_ratio(win_scale),
+                ),
+            };
 
+            // 预留 1.2s 窗口期，避免平滑动画过程中的中间 Resize 事件覆盖用户记忆尺寸
+            prog_resize.store(now_ms() + 1_200, Ordering::SeqCst);
+
+            #[cfg(target_os = "macos")]
+            {
+                aspect_mac::spawn_smooth_window_resize(win.clone(), w as f64, h as f64);
+                let _ = child_hwnd;
+            }
             #[cfg(target_os = "windows")]
             {
                 let h_child = child_hwnd.load(Ordering::SeqCst);
-                if h_child != 0 {
-                    if let Ok(raw_parent) = win.hwnd() {
-                        let avail = available_rect(
-                            (w as f64 * scale).round() as u32,
-                            (h as f64 * scale).round() as u32,
-                            scale,
-                        );
-                        let rect = fit_rect(avail, next_video.width, next_video.height);
-                        embed_win::position_child(raw_parent.0 as isize, h_child, rect);
-                        embed_win::set_child_visible(h_child, true);
-                        if embed_win::is_host_foreground(raw_parent.0 as isize) {
-                            let _ = win.run_on_main_thread(move || {
-                                embed_win::focus_embedded(h_child);
-                            });
-                        }
-                    }
-                }
+                embed_win::spawn_smooth_window_resize(win.clone(), w, h, h_child, next_video);
             }
-            #[cfg(not(target_os = "windows"))]
-            let _ = child_hwnd;
+            #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+            {
+                let _ = win.set_size(LogicalSize::new(w as f64, h as f64));
+                let _ = child_hwnd;
+            }
         }
     }
 
@@ -687,22 +877,17 @@ impl MirrorService {
             .map(|w| monitor_max_height(&w, main_scale))
             .unwrap_or(DEFAULT_WINDOW_MAX_HEIGHT);
 
-        let (init_w, init_h, resizable) = if cfg!(target_os = "windows") {
-            let (w, h) = match saved_size {
-                Some(sz) => (sz.width, sz.height),
-                None => window_fit_size(
-                    video.width,
-                    video.height,
-                    main_scale,
-                    main_max_h,
-                    scale_ratio(win_scale),
-                ),
-            };
-            (w as f64, h as f64, true)
-        } else {
-            // macOS：scrcpy 原生独立窗口展示画面，配套精巧悬浮控制面板承载全部侧边按键
-            (260.0, 460.0, false)
+        let (w, h) = match saved_size {
+            Some(sz) => (sz.width, sz.height),
+            None => window_fit_size(
+                video.width,
+                video.height,
+                main_scale,
+                main_max_h,
+                scale_ratio(win_scale),
+            ),
         };
+        let (init_w, init_h, resizable) = (w as f64, h as f64, true);
 
         let encoded = url_encode_component(serial);
         let init_script = format!("window.__HASH_WINDOW_ROUTE__ = '#/mirror/{}';", encoded);
@@ -736,6 +921,17 @@ impl MirrorService {
             });
         }
 
+        // macOS 下在主 UI 线程挂接 NSWindowDelegate::windowWillResize:toSize: 锁比例（零黑边无级缩放）
+        #[cfg(target_os = "macos")]
+        let mac_ns_win_ptr: usize = win.ns_window().map(|p| p as usize).unwrap_or(0);
+        #[cfg(target_os = "macos")]
+        if mac_ns_win_ptr != 0 {
+            let vs_hook = Arc::clone(&video_size);
+            let _ = win.run_on_main_thread(move || {
+                aspect_mac::install_aspect_lock(mac_ns_win_ptr, vs_hook);
+            });
+        }
+
         // 监听窗口关闭与尺寸变化：关闭即停投屏，缩放实时重排嵌入 HWND 并记录用户尺寸偏好
         let svc_close = Arc::clone(self);
         let serial_close = serial.to_string();
@@ -747,6 +943,8 @@ impl MirrorService {
 
         win.on_window_event(move |event| match event {
             WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed => {
+                #[cfg(target_os = "macos")]
+                aspect_mac::uninstall_aspect_lock(mac_ns_win_ptr);
                 let svc = Arc::clone(&svc_close);
                 let s = serial_close.clone();
                 tauri::async_runtime::spawn(async move {
@@ -776,8 +974,7 @@ impl MirrorService {
                 #[cfg(not(target_os = "windows"))]
                 let _ = &hwnd_ref;
 
-                if cfg!(target_os = "windows")
-                    && !win_ref.is_maximized().unwrap_or(false)
+                if !win_ref.is_maximized().unwrap_or(false)
                     && now_ms() >= programmatic_resize_until.load(Ordering::Relaxed)
                     && new_size.width > 0
                     && new_size.height > 0
