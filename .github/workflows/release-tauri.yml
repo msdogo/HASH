@@ -17,30 +17,17 @@ on:
       - 'v*'
 
 jobs:
-  build:
+  build-macos:
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'macos'
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-latest
-            target: aarch64-apple-darwin
+          - target: aarch64-apple-darwin
             scrcpy_arch: aarch64
-            os_group: macos
-          - runner: macos-latest
-            target: x86_64-apple-darwin
+          - target: x86_64-apple-darwin
             scrcpy_arch: x86_64
-            os_group: macos
-          - runner: windows-latest
-            target: x86_64-pc-windows-msvc
-            scrcpy_arch: x86_64
-            os_group: windows
-
-    if: >-
-      github.event_name != 'workflow_dispatch' ||
-      inputs.platform == 'all' ||
-      inputs.platform == matrix.os_group
-
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-latest
 
     steps:
       - name: Checkout repository
@@ -78,15 +65,62 @@ jobs:
       - name: Run frontend contract tests
         run: npx vitest run tests/tauri-api.test.ts tests/ui-contract.test.ts tests/double-click-wiring.test.ts tests/settings-ipc.test.ts
 
-      - name: Build Tauri bundle
+      - name: Build Tauri macOS bundle
         run: npx tauri build --target ${{ matrix.target }}
 
-      - name: Upload installers
+      - name: Upload macOS installers
         uses: actions/upload-artifact@v4
         with:
           name: hash-${{ matrix.target }}
           path: |
-            src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe
-            src-tauri/target/${{ matrix.target }}/release/bundle/msi/*.msi
             src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
             src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.app
+
+  build-windows:
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'windows'
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Rust artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Fetch platform-tools (adb) & scrcpy
+        run: |
+          npm run fetch-platform-tools
+          npm run fetch-scrcpy
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Run frontend contract tests
+        run: npx vitest run tests/tauri-api.test.ts tests/ui-contract.test.ts tests/double-click-wiring.test.ts tests/settings-ipc.test.ts
+
+      - name: Build Tauri Windows bundle
+        run: npx tauri build --target x86_64-pc-windows-msvc
+
+      - name: Upload Windows installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: hash-x86_64-pc-windows-msvc
+          path: |
+            src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+            src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
