@@ -28,3 +28,8 @@ npm run tauri:build   # 打包应用
 npm test              # 运行单元测试
 npx tsc -b --force    # TypeScript 类型检查
 ```
+
+## 许可证与致谢
+
+- 本项目基于 [GNU General Public License v3.0 (GPL-3.0)](LICENSE) 协议开源。
+- 随包集成 [scrcpy](https://github.com/Genymobile/scrcpy)（Apache-2.0）与 Android SDK Platform-Tools（`adb`，Apache-2.0）。
