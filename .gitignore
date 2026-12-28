@@ -1,24 +1,18 @@
-node_modules/
-dist/
-dist-electron/
-release/
+# Rust Cargo 构建产物
+/target/
+*.rs.bk
+
+# 内置二进制工具（约 17 MB，随包分发但不入库；可用 scripts/fetch-*.mjs 下载）
 resources/platform-tools/
-# 内置 scrcpy（约 17 MB，随包分发但不入库；npm run fetch-scrcpy 可从零重建）
 resources/scrcpy/
+
+# 本地调试与参考目录
 .superpowers/
-# 版本号机制的本机状态（上次 bump 的 commit / 上次打包的版本），不入库
 build-info.json
 *.log
-*.tsbuildinfo
-# 假 adb 是测试替身：源码随仓库走（保证用例可复现），编译产物不入库
 .fakeadbfiles/*.exe
-# 第三方源码参考（escrcpy，约 190 MB）：只为查实现细节下载，不参与构建
 escrcpy-src/
-# 历史安装包备份（约 1 GB）：release/ 已忽略，这个目录同样不入库
+release/
 release2/
 release-*/
-# 本机排查投屏时的一次性调试产物（脚本 / 截图 / 日志）
 tmp-*
-# Tauri Rust 构建与自动生成产物
-src-tauri/target/
-src-tauri/gen/schemas/

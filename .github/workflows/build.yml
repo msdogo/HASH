@@ -1,0 +1,125 @@
+name: Build HASH (Pure Rust GPUI - Windows & macOS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: 'Build target platform'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - macos
+          - windows
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build-macos:
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'macos'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            scrcpy_arch: aarch64
+          - target: x86_64-apple-darwin
+            scrcpy_arch: x86_64
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust artifacts
+        uses: swatinem/rust-cache@v2
+
+      - name: Fetch platform-tools (adb) & scrcpy
+        env:
+          SCRCPY_ARCH: ${{ matrix.scrcpy_arch }}
+        run: |
+          node scripts/fetch-platform-tools.mjs
+          node scripts/fetch-scrcpy.mjs
+
+      - name: Run Rust unit tests
+        run: cargo test --workspace
+
+      - name: Build pure-Rust GPUI release binary
+        run: cargo build --release --target ${{ matrix.target }} -p hash-app
+
+      - name: Package macOS .app bundle
+        run: |
+          APP="dist-macos/HASH.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp "target/${{ matrix.target }}/release/hash" "$APP/Contents/MacOS/HASH"
+          cp -R resources/* "$APP/Contents/Resources/"
+          cat > "$APP/Contents/Info.plist" <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>HASH</string>
+            <key>CFBundleDisplayName</key><string>HASH</string>
+            <key>CFBundleIdentifier</key><string>com.msdogo.hash</string>
+            <key>CFBundleVersion</key><string>2.0.0</string>
+            <key>CFBundleShortVersionString</key><string>2.0.0</string>
+            <key>CFBundleExecutable</key><string>HASH</string>
+            <key>CFBundleIconFile</key><string>icon.icns</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+
+      - name: Upload macOS bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: hash-${{ matrix.target }}
+          path: dist-macos/HASH.app
+
+  build-windows:
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'windows'
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Rust artifacts
+        uses: swatinem/rust-cache@v2
+
+      - name: Fetch platform-tools (adb) & scrcpy
+        run: |
+          node scripts/fetch-platform-tools.mjs
+          node scripts/fetch-scrcpy.mjs
+
+      - name: Run Rust unit tests
+        run: cargo test --workspace
+
+      - name: Build pure-Rust GPUI release binary
+        run: cargo build --release --target x86_64-pc-windows-msvc -p hash-app
+
+      - name: Package Windows portable directory
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-win/HASH/resources | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/hash.exe dist-win/HASH/HASH.exe
+          Copy-Item -Recurse resources/* dist-win/HASH/resources/
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hash-x86_64-pc-windows-msvc
+          path: dist-win/HASH
