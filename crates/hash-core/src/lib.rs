@@ -64,12 +64,19 @@ impl CoreContext {
 
         let resource_dirs = discover_resource_dirs();
         let bus = EventBus::new();
+        let transfer_history = user_data_dir.join("transfer-history.json");
+        let app_icon_cache = user_data_dir.join("app-icons");
         let settings = Arc::new(Mutex::new(SettingsStore::open(
             SettingsStoreConfig::new(user_data_dir, default_download_dir),
         )));
         let devices = Arc::new(Mutex::new(DeviceManager::new()));
         let adb_state = Arc::new(Mutex::new(AdbState::Checking));
-        let transfer = TransferManager::new(bus.clone(), Arc::clone(&adb_state));
+        let transfer = TransferManager::with_history(
+            bus.clone(),
+            Arc::clone(&adb_state),
+            Some(transfer_history),
+            Some(rt.clone()),
+        );
         let capture = Arc::new(CaptureService::new(
             Arc::clone(&devices),
             Arc::clone(&adb_state),
@@ -77,12 +84,13 @@ impl CoreContext {
             Arc::clone(&transfer),
         ));
         let drag = Arc::new(DragOutService::new(bus.clone(), Arc::clone(&transfer)));
-        let apps = Arc::new(AppsService::new(
+        let apps = Arc::new(AppsService::with_icon_cache(
             bus.clone(),
             Arc::clone(&devices),
             Arc::clone(&adb_state),
             Arc::clone(&settings),
             Arc::clone(&transfer),
+            Some(app_icon_cache),
         ));
         let batch = Arc::new(BatchService::new(
             Arc::clone(&devices),

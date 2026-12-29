@@ -15,10 +15,18 @@ use hash_core::CoreContext;
 use crate::views::mirror_window::MirrorView;
 use crate::views::settings_window::SettingsView;
 
+#[derive(Clone, Copy)]
+pub enum WindowSlot {
+    /// 窗口正在异步创建中，阻止并发重复打开
+    Opening,
+    /// 窗口已创建并持有有效句柄
+    Open(WindowHandle<Root>),
+}
+
 pub struct HashGlobal {
     pub core: Arc<CoreContext>,
-    pub settings_window: Option<WindowHandle<Root>>,
-    pub mirror_windows: HashMap<String, WindowHandle<Root>>,
+    pub settings_window: Option<WindowSlot>,
+    pub mirror_windows: HashMap<String, WindowSlot>,
 }
 
 impl Global for HashGlobal {}
@@ -31,60 +39,104 @@ impl HashGlobal {
 
 /// 打开或聚焦独立设置窗口（单实例）。
 pub fn open_settings_window(cx: &mut App) {
-    if let Some(existing) = cx.global::<HashGlobal>().settings_window {
-        if existing
-            .update(cx, |_, window, _| {
-                window.activate_window();
-            })
-            .is_ok()
-        {
-            return;
+    match cx.global::<HashGlobal>().settings_window {
+        Some(WindowSlot::Opening) => return,
+        Some(WindowSlot::Open(existing)) => {
+            if existing
+                .update(cx, |_, window, _| {
+                    window.activate_window();
+                })
+                .is_ok()
+            {
+                return;
+            }
+            cx.global_mut::<HashGlobal>().settings_window = None;
         }
-        cx.global_mut::<HashGlobal>().settings_window = None;
+        None => {}
     }
+
+    cx.global_mut::<HashGlobal>().settings_window = Some(WindowSlot::Opening);
 
     let core = HashGlobal::core(cx);
     let bounds = Bounds::centered(None, size(px(760.), px(700.)), cx);
-    let options = WindowOptions {
+    let mut options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(580.), px(460.))),
         window_decorations: Some(WindowDecorations::Client),
         ..TitleBar::window_options()
     };
+    if let Some(ref mut tb) = options.titlebar {
+        tb.title = Some("HASH - 设置".into());
+    }
 
     let task = cx.open_window(options, move |window, cx| {
+        window.set_window_title("HASH - 设置");
+        #[cfg(target_os = "windows")]
+        if let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window) {
+            if let raw_window_handle::RawWindowHandle::Win32(win32) = handle.as_raw() {
+                crate::tray_win::apply_window_icon(win32.hwnd.get() as isize);
+            }
+        }
         let view = cx.new(|cx| SettingsView::new(Arc::clone(&core), window, cx));
         cx.new(|cx| Root::new(view, window, cx))
     });
-    cx.spawn(async move |cx| {
-        if let Ok(handle) = task.await {
+    cx.spawn(async move |cx| match task.await {
+        Ok(handle) => {
             let _ = cx.update(|cx| {
-                cx.global_mut::<HashGlobal>().settings_window = Some(handle);
+                let slot = &mut cx.global_mut::<HashGlobal>().settings_window;
+                if matches!(slot, Some(WindowSlot::Opening)) {
+                    *slot = Some(WindowSlot::Open(handle));
+                } else {
+                    let _ = handle.update(cx, |_, window, _| {
+                        window.remove_window();
+                    });
+                }
+            });
+        }
+        Err(_) => {
+            let _ = cx.update(|cx| {
+                let slot = &mut cx.global_mut::<HashGlobal>().settings_window;
+                if matches!(slot, Some(WindowSlot::Opening)) {
+                    *slot = None;
+                }
             });
         }
     })
     .detach();
 }
 
-/// 为指定投屏会话打开或聚焦独立原生 GPUI 投屏窗口。
+/// 如果该设备的投屏窗口已打开或正在打开，则聚焦（或等待其打开）并返回 `true`。
+pub fn focus_mirror_window(serial: &str, cx: &mut App) -> bool {
+    match cx.global::<HashGlobal>().mirror_windows.get(serial).copied() {
+        Some(WindowSlot::Opening) => true,
+        Some(WindowSlot::Open(existing)) => {
+            if existing
+                .update(cx, |_, window, _| {
+                    window.activate_window();
+                })
+                .is_ok()
+            {
+                true
+            } else {
+                cx.global_mut::<HashGlobal>().mirror_windows.remove(serial);
+                false
+            }
+        }
+        None => false,
+    }
+}
+
+/// 为指定投屏会话打开或聚焦独立原生 GPUI 投屏窗口（按设备单实例）。
 pub fn open_mirror_window(session: MirrorSession, cx: &mut App) {
     let serial = session.serial.clone();
-    if let Some(existing) = cx
-        .global::<HashGlobal>()
-        .mirror_windows
-        .get(&serial)
-        .copied()
-    {
-        if existing
-            .update(cx, |_, window, _| {
-                window.activate_window();
-            })
-            .is_ok()
-        {
-            return;
-        }
-        cx.global_mut::<HashGlobal>().mirror_windows.remove(&serial);
+    if focus_mirror_window(&serial, cx) {
+        return;
     }
+
+    // 同步占位，避免 cx.open_window 异步完成前被重复调用（如事件总线 + start_mirror 并发或连点）
+    cx.global_mut::<HashGlobal>()
+        .mirror_windows
+        .insert(serial.clone(), WindowSlot::Opening);
 
     let core = HashGlobal::core(cx);
     let (win_w, win_h) = if cfg!(target_os = "windows") {
@@ -106,24 +158,43 @@ pub fn open_mirror_window(session: MirrorSession, cx: &mut App) {
         (260.0, 480.0)
     };
 
+    let mirror_title = session.title.clone();
     let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
-    let options = WindowOptions {
+    let mut options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(220.), px(320.))),
         window_decorations: Some(WindowDecorations::Client),
         ..TitleBar::window_options()
     };
+    if let Some(ref mut tb) = options.titlebar {
+        tb.title = Some(mirror_title.clone().into());
+    }
 
     let task = cx.open_window(options, move |window, cx| {
+        window.set_window_title(&mirror_title);
         let view = cx.new(|cx| MirrorView::new(Arc::clone(&core), session, window, cx));
         cx.new(|cx| Root::new(view, window, cx))
     });
-    cx.spawn(async move |cx| {
-        if let Ok(handle) = task.await {
+    cx.spawn(async move |cx| match task.await {
+        Ok(handle) => {
             let _ = cx.update(|cx| {
-                cx.global_mut::<HashGlobal>()
-                    .mirror_windows
-                    .insert(serial, handle);
+                let slots = &mut cx.global_mut::<HashGlobal>().mirror_windows;
+                if matches!(slots.get(&serial), Some(WindowSlot::Opening)) {
+                    slots.insert(serial, WindowSlot::Open(handle));
+                } else {
+                    // 窗口创建期间会话已结束或被主动关闭，立即销毁多余窗口
+                    let _ = handle.update(cx, |_, window, _| {
+                        window.remove_window();
+                    });
+                }
+            });
+        }
+        Err(_) => {
+            let _ = cx.update(|cx| {
+                let slots = &mut cx.global_mut::<HashGlobal>().mirror_windows;
+                if matches!(slots.get(&serial), Some(WindowSlot::Opening)) {
+                    slots.remove(&serial);
+                }
             });
         }
     })
@@ -132,7 +203,9 @@ pub fn open_mirror_window(session: MirrorSession, cx: &mut App) {
 
 /// 关闭某台设备的投屏窗口（会话结束或设备掉线时调用）。
 pub fn close_mirror_window(serial: &str, cx: &mut App) {
-    if let Some(handle) = cx.global_mut::<HashGlobal>().mirror_windows.remove(serial) {
+    if let Some(WindowSlot::Open(handle)) =
+        cx.global_mut::<HashGlobal>().mirror_windows.remove(serial)
+    {
         let _ = handle.update(cx, |_, window, _| {
             window.remove_window();
         });

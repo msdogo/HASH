@@ -68,6 +68,7 @@ impl MirrorView {
         if let Ok(handle) = window.window_handle() {
             if let RawWindowHandle::Win32(win32) = handle.as_raw() {
                 let host_hwnd = win32.hwnd.get() as isize;
+                crate::tray_win::apply_window_icon(host_hwnd);
                 let scale = window.scale_factor() as f64;
                 let core_embed = Arc::clone(&core);
                 let serial_embed = serial.clone();

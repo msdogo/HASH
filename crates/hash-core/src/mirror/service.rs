@@ -90,6 +90,7 @@ pub struct MirrorService {
     adb_state: Arc<Mutex<AdbState>>,
     settings: Arc<Mutex<SettingsStore>>,
     sessions: tokio::sync::Mutex<HashMap<String, ActiveMirror>>,
+    start_locks: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl MirrorService {
@@ -107,6 +108,7 @@ impl MirrorService {
             adb_state,
             settings,
             sessions: tokio::sync::Mutex::new(HashMap::new()),
+            start_locks: tokio::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -129,6 +131,17 @@ impl MirrorService {
     }
 
     pub async fn start(self: &Arc<Self>, serial: &str) -> Result<MirrorSession, &'static str> {
+        // 按设备串行化启动流程，防止快速连点在 screen_of / spawn 期间拉起多个 scrcpy 进程
+        let serial_lock = {
+            let mut locks = self.start_locks.lock().await;
+            Arc::clone(
+                locks
+                    .entry(serial.to_string())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        };
+        let _start_guard = serial_lock.lock().await;
+
         {
             let guard = self.sessions.lock().await;
             if let Some(existing) = guard.get(serial) {
@@ -246,6 +259,7 @@ impl MirrorService {
         // 后台监控 scrcpy 子进程退出
         let svc = Arc::clone(self);
         let serial_watch = serial.to_string();
+        let token_watch = token;
         let hwnd_watch = Arc::clone(&child_hwnd);
         tokio::spawn(async move {
             let stderr_task = tokio::spawn(async move {
@@ -299,7 +313,14 @@ impl MirrorService {
 
             let was_active = {
                 let mut guard = svc.sessions.lock().await;
-                guard.remove(&serial_watch).is_some()
+                if guard
+                    .get(&serial_watch)
+                    .is_some_and(|active| active.session.token == token_watch)
+                {
+                    guard.remove(&serial_watch).is_some()
+                } else {
+                    false
+                }
             };
             if was_active {
                 if exited_code == Some(0) {

@@ -3024,6 +3024,7 @@ dependencies = [
  "raw-window-handle",
  "rfd",
  "tokio",
+ "windows-sys 0.59.0",
  "winresource",
 ]
 

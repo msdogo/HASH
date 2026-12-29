@@ -12,7 +12,8 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{Disableable as _, Sizable as _, TitleBar};
+use gpui_kit::component::theme::ActiveTheme as _;
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hash_core::adb::list_parser::FileEntry;
@@ -32,7 +33,9 @@ use hash_core::transfer::manager::TransferStatus;
 use hash_core::transfer::{Direction, EnqueueIntent, TransferSnapshot};
 use hash_core::CoreContext;
 
-use crate::app_state::{close_mirror_window, open_mirror_window, open_settings_window};
+use crate::app_state::{
+    close_mirror_window, focus_mirror_window, open_mirror_window, open_settings_window,
+};
 use crate::theme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +69,7 @@ struct FileClipboard {
 pub struct MainView {
     core: Arc<CoreContext>,
     lang: Lang,
+    app_icon: Arc<Image>,
     settings: SettingsData,
     adb: AdbState,
     devices: Vec<DeviceSession>,
@@ -81,10 +85,18 @@ pub struct MainView {
     sort_key: SortKey,
     sort_asc: bool,
     selected_names: HashSet<String>,
+    last_selected_name: Option<String>,
+    drag_select_anchor: Option<usize>,
+    drag_select_base: HashSet<String>,
+    drag_select_moved: bool,
     file_search_input: Entity<InputState>,
     prompt_input: Entity<InputState>,
     inline_prompt: Option<InlinePrompt>,
     clipboard: Option<FileClipboard>,
+
+    // 侧栏可拖拽分栏宽度
+    sidebar_width: f32,
+    resizing_sidebar: bool,
 
     // 应用页状态
     apps: Vec<AppEntry>,
@@ -92,6 +104,8 @@ pub struct MainView {
     app_search_input: Entity<InputState>,
     expanded_app: Option<String>,
     app_details: HashMap<String, AppDetail>,
+    app_icons: HashMap<String, Option<Arc<Image>>>,
+    app_icons_loading: HashSet<String>,
     install_progress: Option<InstallProgress>,
     pending_app_danger: Option<(String, &'static str)>,
 
@@ -104,8 +118,11 @@ pub struct MainView {
     // 录屏 & 投屏 & 传输队列 & 提示条
     recording_serials: HashSet<String>,
     mirroring_serials: HashSet<String>,
+    mirror_starting: HashSet<String>,
     transfer_snap: TransferSnapshot,
     transfer_open: bool,
+    transfer_pinned: bool,
+    transfer_auto_hide_gen: u64,
     banner: Option<(bool, String)>, // (is_error, text)
 
     _subscriptions: Vec<Subscription>,
@@ -205,10 +222,43 @@ impl MainView {
                         let _ = this.update(cx, |view, cx| {
                             let had_active = view.transfer_snap.running + view.transfer_snap.queued;
                             let now_active = snap.running + snap.queued;
-                            if had_active == 0 && now_active > 0 {
-                                view.transfer_open = true;
-                            }
+                            let prev_done_fs = view
+                                .transfer_snap
+                                .tasks
+                                .iter()
+                                .filter(|t| {
+                                    t.status == TransferStatus::Done
+                                        && matches!(
+                                            t.direction,
+                                            Direction::Push | Direction::Copy | Direction::Move
+                                        )
+                                })
+                                .count();
+                            let now_done_fs = snap
+                                .tasks
+                                .iter()
+                                .filter(|t| {
+                                    t.status == TransferStatus::Done
+                                        && matches!(
+                                            t.direction,
+                                            Direction::Push | Direction::Copy | Direction::Move
+                                        )
+                                })
+                                .count();
                             view.transfer_snap = snap;
+                            if had_active == 0 && now_active > 0 {
+                                view.open_transfer_auto(cx);
+                            } else if had_active > 0
+                                && now_active == 0
+                                && view.transfer_open
+                                && !view.transfer_pinned
+                            {
+                                view.schedule_transfer_auto_hide(cx);
+                            }
+                            if now_done_fs > prev_done_fs && view.page == ActivePage::Files {
+                                let reload = view.cwd.clone();
+                                view.load_dir(reload, cx);
+                            }
                             cx.notify();
                         });
                     }
@@ -250,9 +300,20 @@ impl MainView {
             }
         });
 
+        let app_icon = Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!("../../../../resources/icon.png").to_vec(),
+        ));
+        let sidebar_width = core
+            .settings
+            .lock()
+            .map(|s| s.get_sidebar_width())
+            .unwrap_or(hash_core::settings::DEFAULT_SIDEBAR_WIDTH);
+
         let mut view = Self {
             core,
             lang,
+            app_icon,
             settings,
             adb,
             devices,
@@ -266,15 +327,23 @@ impl MainView {
             sort_key: SortKey::Name,
             sort_asc: true,
             selected_names: HashSet::new(),
+            last_selected_name: None,
+            drag_select_anchor: None,
+            drag_select_base: HashSet::new(),
+            drag_select_moved: false,
             file_search_input,
             prompt_input,
             inline_prompt: None,
             clipboard: None,
+            sidebar_width,
+            resizing_sidebar: false,
             apps: Vec::new(),
             apps_loading: false,
             app_search_input,
             expanded_app: None,
             app_details: HashMap::new(),
+            app_icons: HashMap::new(),
+            app_icons_loading: HashSet::new(),
             install_progress: None,
             pending_app_danger: None,
             batch_picked: HashSet::new(),
@@ -283,8 +352,11 @@ impl MainView {
             batch_result: None,
             recording_serials: HashSet::new(),
             mirroring_serials: HashSet::new(),
+            mirror_starting: HashSet::new(),
             transfer_snap,
             transfer_open: false,
+            transfer_pinned: false,
+            transfer_auto_hide_gen: 0,
             banner: None,
             _subscriptions: subscriptions,
             _event_task: event_task,
@@ -309,6 +381,35 @@ impl MainView {
         }
     }
 
+    /// 非手动点击触发的传输队列自动展开：若用户未手动固定，则在空闲 10 秒后自动收起。
+    fn open_transfer_auto(&mut self, cx: &mut Context<Self>) {
+        self.transfer_open = true;
+        if !self.transfer_pinned {
+            self.schedule_transfer_auto_hide(cx);
+        }
+    }
+
+    fn schedule_transfer_auto_hide(&mut self, cx: &mut Context<Self>) {
+        self.transfer_auto_hide_gen = self.transfer_auto_hide_gen.wrapping_add(1);
+        let gen = self.transfer_auto_hide_gen;
+        let rt = self.core.rt.clone();
+        cx.spawn(async move |this, cx| {
+            let _ = rt
+                .spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                let active = view.transfer_snap.running + view.transfer_snap.queued;
+                if !view.transfer_pinned && view.transfer_auto_hide_gen == gen && active == 0 {
+                    view.transfer_open = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn current_device(&self) -> Option<&DeviceSession> {
         let serial = self.selected_serial.as_deref()?;
         self.devices.iter().find(|d| d.serial == serial)
@@ -329,6 +430,7 @@ impl MainView {
             .unwrap_or_else(|| "/sdcard".to_string());
         self.cwd = remembered.clone();
         self.selected_names.clear();
+        self.last_selected_name = None;
         self.inline_prompt = None;
         self.expanded_app = None;
         self.app_details.clear();
@@ -352,6 +454,7 @@ impl MainView {
         };
         self.files_loading = true;
         self.selected_names.clear();
+        self.last_selected_name = None;
         cx.notify();
 
         let core = Arc::clone(&self.core);
@@ -463,12 +566,11 @@ impl MainView {
             .map(|s| s.get_download_dir())
             .unwrap_or_else(|_| self.settings.download_dir.clone());
         let core = Arc::clone(&self.core);
-        self.transfer_open = true;
+        self.open_transfer_auto(cx);
         cx.notify();
 
         cx.spawn(async move |this, cx| {
             let mut failed: Option<&'static str> = None;
-            let count = remote_paths.len();
             let core_run = Arc::clone(&core);
             let res = core
                 .rt
@@ -495,17 +597,8 @@ impl MainView {
             let _ = this.update(cx, |view, cx| {
                 if let Some(code) = res {
                     view.banner = Some((true, error_text(view.lang, code).to_string()));
-                } else {
-                    view.banner = Some((
-                        false,
-                        format!(
-                            "{} ({})",
-                            view.t("已加入下载队列", "Added to download queue"),
-                            count
-                        ),
-                    ));
+                    cx.notify();
                 }
-                cx.notify();
             });
         })
         .detach();
@@ -525,11 +618,10 @@ impl MainView {
         }
         let dst_dir = self.cwd.clone();
         let core = Arc::clone(&self.core);
-        self.transfer_open = true;
+        self.open_transfer_auto(cx);
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let count = files.len();
             let core_run = Arc::clone(&core);
             let err_opt = core
                 .rt
@@ -557,17 +649,8 @@ impl MainView {
             let _ = this.update(cx, |view, cx| {
                 if let Some(code) = err_opt {
                     view.banner = Some((true, error_text(view.lang, code).to_string()));
-                } else {
-                    view.banner = Some((
-                        false,
-                        format!(
-                            "{} ({})",
-                            view.t("已加入上传队列", "Added to upload queue"),
-                            count
-                        ),
-                    ));
+                    cx.notify();
                 }
-                cx.notify();
             });
         })
         .detach();
@@ -704,6 +787,9 @@ impl MainView {
             is_cut,
             sources,
         });
+        // 复制/剪切后清空多选态，底部浮动栏立即直接切入「粘贴到此目录」确认态
+        self.selected_names.clear();
+        self.last_selected_name = None;
         cx.notify();
     }
 
@@ -717,36 +803,47 @@ impl MainView {
         if clip.serial != serial {
             return;
         }
-        let Ok(adb) = self.core.require_device_and_adb(&serial) else {
-            return;
-        };
         let dst = self.cwd.clone();
+        let direction = if clip.is_cut {
+            Direction::Move
+        } else {
+            Direction::Copy
+        };
         let core = Arc::clone(&self.core);
-        if clip.is_cut {
-            self.clipboard = None;
-        }
+        self.clipboard = None;
+        self.open_transfer_auto(cx);
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let res = core
+            let core_run = Arc::clone(&core);
+            let err_opt = core
                 .rt
                 .spawn(async move {
-                    operations::copy_or_move(&serial, &adb, &clip.sources, Some(&dst), clip.is_cut)
-                        .await
-                })
-                .await;
-            let _ = this.update(cx, |view, cx| {
-                if let Ok(data) = res {
-                    if data.results.iter().any(|r| !r.ok) {
-                        view.banner = Some((
-                            true,
-                            error_text(view.lang, hash_core::error::E_OP_PARTIAL).to_string(),
-                        ));
+                    let mut failed: Option<&'static str> = None;
+                    for src in clip.sources {
+                        if let Err(code) = core_run
+                            .transfer
+                            .enqueue(EnqueueIntent {
+                                serial: serial.clone(),
+                                direction,
+                                src,
+                                dst_dir: dst.clone(),
+                            })
+                            .await
+                        {
+                            failed = Some(code);
+                        }
                     }
+                    failed
+                })
+                .await
+                .unwrap_or(Some(hash_core::error::E_SYNC_FAILED));
+
+            let _ = this.update(cx, |view, cx| {
+                if let Some(code) = err_opt {
+                    view.banner = Some((true, error_text(view.lang, code).to_string()));
+                    cx.notify();
                 }
-                let reload = view.cwd.clone();
-                view.load_dir(reload, cx);
-                cx.notify();
             });
         })
         .detach();
@@ -755,14 +852,24 @@ impl MainView {
     /* ============ 单机截录屏 & 投屏 ============ */
 
     fn start_mirror(&mut self, serial: String, cx: &mut Context<Self>) {
+        // 已有窗口（或正在打开）时直接聚焦，避免重复发起启动
+        if focus_mirror_window(&serial, cx) {
+            return;
+        }
+        // 正在启动中时忽略重复点击
+        if !self.mirror_starting.insert(serial.clone()) {
+            return;
+        }
         let core = Arc::clone(&self.core);
         let rt = core.rt.clone();
+        let serial_key = serial.clone();
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn(async move { core.mirror.start(&serial).await })
                 .await
                 .unwrap_or(Err(hash_core::error::E_MIRROR_START_FAILED));
             let _ = this.update(cx, |view, cx| {
+                view.mirror_starting.remove(&serial_key);
                 match res {
                     Ok(session) => {
                         view.mirroring_serials.insert(session.serial.clone());
@@ -784,7 +891,7 @@ impl MainView {
         };
         let core = Arc::clone(&self.core);
         let rt = core.rt.clone();
-        self.transfer_open = true;
+        self.open_transfer_auto(cx);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let res = rt
@@ -827,7 +934,7 @@ impl MainView {
                     view.recording_serials.remove(&serial);
                     match res {
                         Ok(r) => {
-                            view.transfer_open = true;
+                            view.open_transfer_auto(cx);
                             view.banner = Some((
                                 false,
                                 format!("{}: {}", view.t("录屏已拉回", "Recording queued"), r.local_path),
@@ -872,6 +979,7 @@ impl MainView {
         cx.notify();
         let core = Arc::clone(&self.core);
         let rt = core.rt.clone();
+        let serial_for_icons = serial.clone();
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn(async move { core.apps.list_apps(&serial).await })
@@ -880,13 +988,72 @@ impl MainView {
             let _ = this.update(cx, |view, cx| {
                 view.apps_loading = false;
                 match res {
-                    Ok(list) => view.apps = list,
+                    Ok(list) => {
+                        view.apps = list;
+                        view.fetch_missing_app_icons(serial_for_icons, cx);
+                    }
                     Err(code) => {
                         view.banner = Some((true, error_text(view.lang, code).to_string()));
                     }
                 }
                 cx.notify();
             });
+        })
+        .detach();
+    }
+
+    fn fetch_missing_app_icons(&mut self, serial: String, cx: &mut Context<Self>) {
+        let mut pending: Vec<(String, String, i64)> = Vec::new();
+        for app in &self.apps {
+            let key = format!("{}@{}", app.package_name, app.version_code);
+            if !self.app_icons.contains_key(&key) && self.app_icons_loading.insert(key.clone()) {
+                pending.push((key, app.package_name.clone(), app.version_code));
+            }
+        }
+        if pending.is_empty() {
+            return;
+        }
+
+        let core = Arc::clone(&self.core);
+        let rt = core.rt.clone();
+        let (tx, mut rx) =
+            tokio::sync::mpsc::unbounded_channel::<(String, Option<hash_core::apps::AppIconData>)>();
+
+        rt.spawn(async move {
+            let sem = Arc::new(tokio::sync::Semaphore::new(4));
+            for (key, pkg, vc) in pending {
+                let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
+                    break;
+                };
+                let core_c = Arc::clone(&core);
+                let serial_c = serial.clone();
+                let tx_c = tx.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let icon = core_c.apps.app_icon(&serial_c, &pkg, vc).await;
+                    let _ = tx_c.send((key, icon));
+                });
+            }
+        });
+
+        cx.spawn(async move |this, cx| {
+            while let Some((key, icon_opt)) = rx.recv().await {
+                let img_opt = icon_opt.map(|data| {
+                    let fmt = match data.format {
+                        hash_core::apps::AppIconFormat::Png => ImageFormat::Png,
+                        hash_core::apps::AppIconFormat::Webp => ImageFormat::Webp,
+                    };
+                    Arc::new(Image::from_bytes(fmt, data.bytes))
+                });
+                let updated = this.update(cx, |view, cx| {
+                    view.app_icons_loading.remove(&key);
+                    view.app_icons.insert(key, img_opt);
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
         })
         .detach();
     }
@@ -1007,7 +1174,7 @@ impl MainView {
                 match res {
                     Ok(info) => {
                         if action == "pull" {
-                            view.transfer_open = true;
+                            view.open_transfer_auto(cx);
                         }
                         if action == "uninstall" {
                             view.load_apps(cx);
@@ -1044,7 +1211,7 @@ impl MainView {
         };
         let dst = dir.to_string_lossy().to_string();
         self.batch_running = true;
-        self.transfer_open = true;
+        self.open_transfer_auto(cx);
         cx.notify();
         let core = Arc::clone(&self.core);
         let rt = core.rt.clone();
@@ -1105,7 +1272,7 @@ impl MainView {
             .map(|p| p.to_string_lossy().to_string())
             .collect();
         self.batch_running = true;
-        self.transfer_open = true;
+        self.open_transfer_auto(cx);
         cx.notify();
         let core = Arc::clone(&self.core);
         let rt = core.rt.clone();
@@ -1164,13 +1331,12 @@ impl MainView {
         };
 
         div()
-            .w(px(228.))
+            .w(px(self.sidebar_width))
             .flex_shrink_0()
             .flex()
             .flex_col()
             .h_full()
             .px_2p5()
-            .pb_2p5()
             .gap_2()
             // 全部设备总览按钮
             .child(
@@ -1267,20 +1433,35 @@ impl MainView {
                         div()
                             .id(SharedString::from(format!("dev-{}", serial)))
                             .flex()
+                            .relative()
                             .items_center()
                             .justify_between()
                             .gap_2()
-                            .px_2p5()
+                            .pl_3()
+                            .pr_2p5()
                             .py_2()
-                            .rounded_lg()
+                            .rounded(px(10.))
                             .cursor_pointer()
                             .border_1()
                             .when(is_selected, |d| {
                                 d.bg(theme::bg_card())
                                     .border_color(theme::border_color())
+                                    .shadow_xs()
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .left_0()
+                                            .top_2()
+                                            .bottom_2()
+                                            .w(px(3.))
+                                            .rounded_r(px(3.))
+                                            .bg(theme::accent_orange()),
+                                    )
                             })
-                            .when(!is_selected, |d| d.border_color(gpui_kit::transparent_black()))
-                            .hover(|s| s.bg(theme::bg_hover()))
+                            .when(!is_selected, |d| {
+                                d.border_color(gpui_kit::transparent_black())
+                                    .hover(|s| s.bg(theme::bg_hover()))
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.select_device(serial_click.clone(), cx);
                             }))
@@ -1337,11 +1518,18 @@ impl MainView {
                         )
                     }),
             )
-            // 底部设备统计
+            // 1.0.0 风格：左侧设备栏内嵌传输队列面板（不遮挡右侧文件区）
+            .when(self.transfer_open, |rail| {
+                rail.child(self.render_transfer_queue_panel(cx))
+            })
+            // 底部设备统计（与右侧文件栏底部分隔线对齐同一水平线）
             .child(
                 div()
+                    .h(px(30.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
                     .px_2()
-                    .pt_2()
                     .border_t_1()
                     .border_color(theme::border_color())
                     .text_xs()
@@ -1397,38 +1585,70 @@ impl MainView {
                         div()
                             .flex()
                             .items_center()
-                            .gap_1()
-                            .p_0p5()
-                            .rounded_lg()
-                            .bg(theme::bg_subtle())
-                            .border_1()
-                            .border_color(theme::border_color())
+                            .gap_0p5()
+                            .p(px(3.))
+                            .rounded(px(9.))
+                            .bg(theme::bg_pill())
                             .child(
-                                Button::new("tab-files")
-                                    .xsmall()
-                                    .icon(IconName::Folder)
-                                    .when(self.page == ActivePage::Files, |b| b.primary())
-                                    .when(self.page != ActivePage::Files, |b| b.ghost())
-                                    .label(self.t("文件", "Files"))
+                                div()
+                                    .id("tab-files")
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .px_3p5()
+                                    .py_1()
+                                    .rounded(px(7.))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .when(self.page == ActivePage::Files, |d| {
+                                        d.bg(theme::bg_card())
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::text_primary())
+                                            .shadow_xs()
+                                    })
+                                    .when(self.page != ActivePage::Files, |d| {
+                                        d.font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::text_secondary())
+                                            .hover(|s| s.text_color(theme::text_primary()))
+                                    })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.page = ActivePage::Files;
                                         let dir = this.cwd.clone();
                                         this.load_dir(dir, cx);
                                         cx.notify();
-                                    })),
+                                    }))
+                                    .child(Icon::new(IconName::Folder).size(px(14.)))
+                                    .child(self.t("文件", "Files")),
                             )
                             .child(
-                                Button::new("tab-apps")
-                                    .xsmall()
-                                    .icon(IconName::Package)
-                                    .when(self.page == ActivePage::Apps, |b| b.primary())
-                                    .when(self.page != ActivePage::Apps, |b| b.ghost())
-                                    .label(self.t("应用", "Apps"))
+                                div()
+                                    .id("tab-apps")
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .px_3p5()
+                                    .py_1()
+                                    .rounded(px(7.))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .when(self.page == ActivePage::Apps, |d| {
+                                        d.bg(theme::bg_card())
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::text_primary())
+                                            .shadow_xs()
+                                    })
+                                    .when(self.page != ActivePage::Apps, |d| {
+                                        d.font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::text_secondary())
+                                            .hover(|s| s.text_color(theme::text_primary()))
+                                    })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.page = ActivePage::Apps;
                                         this.load_apps(cx);
                                         cx.notify();
-                                    })),
+                                    }))
+                                    .child(Icon::new(IconName::Package).size(px(14.)))
+                                    .child(self.t("应用", "Apps")),
                             ),
                     ),
             )
@@ -1438,53 +1658,129 @@ impl MainView {
                     .items_center()
                     .gap_2()
                     .child(
-                        Button::new("hdr-mirror")
-                            .small()
-                            .icon(IconName::Monitor)
-                            .disabled(!is_online)
-                            .label(self.t("投屏", "Mirror"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.start_mirror(serial.clone(), cx);
-                            })),
+                        div()
+                            .id("hdr-mirror")
+                            .h(px(34.))
+                            .px_3p5()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(theme::border_color())
+                            .bg(theme::bg_card())
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .when(is_online, |b| {
+                                b.cursor_pointer()
+                                    .text_color(theme::text_primary())
+                                    .hover(|s| {
+                                        s.bg(theme::bg_subtle())
+                                            .border_color(theme::text_muted())
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.start_mirror(serial.clone(), cx);
+                                    }))
+                            })
+                            .when(!is_online, |b| b.opacity(0.4).text_color(theme::text_muted()))
+                            .child(Icon::new(IconName::Smartphone).size(px(15.)))
+                            .child(self.t("投屏", "Mirror")),
                     )
                     .child(
-                        Button::new("hdr-shot")
-                            .small()
-                            .icon(IconName::Camera)
-                            .disabled(!is_online)
-                            .label(self.t("截图", "Screenshot"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.take_screenshot(cx);
-                            })),
+                        div()
+                            .id("hdr-shot")
+                            .h(px(34.))
+                            .px_3()
+                            .rounded_lg()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .when(is_online, |b| {
+                                b.cursor_pointer()
+                                    .text_color(theme::text_secondary())
+                                    .hover(|s| {
+                                        s.bg(theme::bg_pill())
+                                            .text_color(theme::text_primary())
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.take_screenshot(cx);
+                                    }))
+                            })
+                            .when(!is_online, |b| b.opacity(0.4).text_color(theme::text_muted()))
+                            .child(Icon::new(IconName::Camera).size(px(15.)))
+                            .child(self.t("截图", "Screenshot")),
                     )
                     .child(
-                        Button::new("hdr-rec")
-                            .small()
-                            .icon(IconName::Video)
-                            .disabled(!is_online)
-                            .when(is_rec, |b| b.danger())
-                            .label(if is_rec {
+                        div()
+                            .id("hdr-rec")
+                            .h(px(34.))
+                            .px_3()
+                            .rounded_lg()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .when(is_rec, |b| {
+                                b.border_1()
+                                    .border_color(theme::danger())
+                                    .bg(theme::danger_bg())
+                                    .text_color(theme::danger())
+                            })
+                            .when(!is_rec && is_online, |b| {
+                                b.text_color(theme::text_secondary()).hover(|s| {
+                                    s.bg(theme::bg_pill())
+                                        .text_color(theme::text_primary())
+                                })
+                            })
+                            .when(is_online, |b| {
+                                b.cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_record(cx);
+                                    }))
+                            })
+                            .when(!is_online, |b| b.opacity(0.4).text_color(theme::text_muted()))
+                            .child(
+                                Icon::new(if is_rec {
+                                    IconName::Square
+                                } else {
+                                    IconName::CircleDot
+                                })
+                                .size(px(15.)),
+                            )
+                            .child(if is_rec {
                                 self.t("停止录屏", "Stop Rec")
                             } else {
                                 self.t("录屏", "Record")
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_record(cx);
-                            })),
+                            }),
                     ),
             )
     }
 
     fn render_files_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let visible = self.visible_entries(cx);
+        let visible_names: Vec<String> = visible.iter().map(|e| e.name.clone()).collect();
         let dir_count = visible.iter().filter(|e| e.is_dir).count();
         let file_count = visible.len() - dir_count;
         let sel_count = self.selected_names.len();
+        let all_selected = !visible.is_empty()
+            && visible.iter().all(|e| self.selected_names.contains(&e.name));
         let segments = theme::path_segments(&self.cwd);
         let can_up = theme::parent_dir(&self.cwd).is_some();
         let tz = self.tz_offset_minutes;
+        let single_entry = if sel_count == 1 {
+            self.entries
+                .iter()
+                .find(|e| self.selected_names.contains(&e.name))
+                .cloned()
+        } else {
+            None
+        };
 
         div()
+            .relative()
             .flex()
             .flex_col()
             .flex_1()
@@ -1499,10 +1795,10 @@ impl MainView {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .px_4()
+                    .px_5()
                     .py_2p5()
                     .border_b_1()
-                    .border_color(theme::border_color())
+                    .border_color(theme::border_subtle())
                     .child(
                         Button::new("btn-up")
                             .ghost()
@@ -1526,7 +1822,7 @@ impl MainView {
                             .rounded_lg()
                             .bg(theme::bg_subtle())
                             .border_1()
-                            .border_color(theme::border_color())
+                            .border_color(theme::border_subtle())
                             .overflow_hidden()
                             .children(segments.into_iter().enumerate().map(|(i, (label, path))| {
                                 div()
@@ -1558,7 +1854,7 @@ impl MainView {
                                     )
                             })),
                     )
-                    .child(div().w(px(190.)).child(Input::new(&self.file_search_input).small()))
+                    .child(div().w(px(196.)).child(Input::new(&self.file_search_input).small()))
                     .child(
                         Button::new("btn-hidden")
                             .ghost()
@@ -1603,222 +1899,129 @@ impl MainView {
                             })),
                     ),
             )
-            // 选中项操作栏
-            .when(sel_count > 0, |d| {
-                let single_entry = if sel_count == 1 {
-                    self.entries
-                        .iter()
-                        .find(|e| self.selected_names.contains(&e.name))
-                        .cloned()
-                } else {
-                    None
-                };
-                d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .px_4()
-                        .py_1p5()
-                        .bg(theme::bg_subtle())
-                        .border_b_1()
-                        .border_color(theme::border_color())
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme::text_secondary())
-                                .child(format!("{} {}", self.t("已选", "Selected"), sel_count)),
-                        )
-                        .child(
-                            Button::new("act-dl")
-                                .xsmall()
-                                .icon(IconName::Download)
-                                .label(self.t("下载", "Download"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let paths: Vec<String> = this
-                                        .entries
-                                        .iter()
-                                        .filter(|e| !e.is_dir && this.selected_names.contains(&e.name))
-                                        .map(|e| remote_join(&this.cwd, &e.name))
-                                        .collect();
-                                    if !paths.is_empty() {
-                                        this.enqueue_download_paths(paths, cx);
-                                    }
-                                })),
-                        )
-                        .child(
-                            Button::new("act-copy")
-                                .xsmall()
-                                .icon(IconName::Copy)
-                                .label(self.t("复制", "Copy"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.set_clipboard_selected(false, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("act-cut")
-                                .xsmall()
-                                .icon(IconName::Scissors)
-                                .label(self.t("剪切", "Cut"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.set_clipboard_selected(true, cx);
-                                })),
-                        )
-                        .when_some(single_entry, |bar, entry| {
-                            bar.child(
-                                Button::new("act-rename")
+            // 内联新建/重命名输入框（删除确认与剪贴板粘贴已统一收拢至底部浮动菜单栏）
+            .when_some(
+                self.inline_prompt
+                    .clone()
+                    .filter(|p| !matches!(p, InlinePrompt::ConfirmDelete { .. })),
+                |d, prompt| {
+                    let title = match &prompt {
+                        InlinePrompt::Mkdir => {
+                            self.t("新建文件夹名称：", "New folder name:").to_string()
+                        }
+                        InlinePrompt::Rename { old_name, .. } => {
+                            format!("{} {} ->", self.t("重命名", "Rename"), old_name)
+                        }
+                        InlinePrompt::ConfirmDelete { .. } => unreachable!(),
+                    };
+                    d.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_4()
+                            .py_2()
+                            .bg(theme::bg_subtle())
+                            .border_b_1()
+                            .border_color(theme::border_color())
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::text_primary())
+                                    .child(title),
+                            )
+                            .child(div().w(px(260.)).child(Input::new(&self.prompt_input).small()))
+                            .child(
+                                Button::new("prompt-ok")
                                     .xsmall()
-                                    .label(self.t("重命名", "Rename"))
-                                    .on_click(cx.listener(move |this, _, win, cx| {
-                                        this.start_rename(&entry, win, cx);
+                                    .primary()
+                                    .label(self.t("确定", "Confirm"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirm_inline_prompt(cx);
                                     })),
                             )
-                        })
-                        .child(
-                            Button::new("act-delete")
-                                .xsmall()
-                                .danger()
-                                .icon(IconName::Trash)
-                                .label(self.t("删除", "Delete"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.start_delete_selected(cx);
-                                })),
-                        ),
-                )
-            })
-            // 剪贴板粘贴提示条
-            .when_some(self.clipboard.clone(), |d, clip| {
-                d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .px_4()
-                        .py_1p5()
-                        .bg(theme::bg_selected())
-                        .border_b_1()
-                        .border_color(theme::border_color())
-                        .child(div().text_xs().text_color(theme::text_primary()).child(
-                            format!(
-                                "{} {} {}",
-                                if clip.is_cut {
-                                    self.t("已剪切", "Cut")
-                                } else {
-                                    self.t("已复制", "Copied")
-                                },
-                                clip.sources.len(),
-                                self.t("项", "item(s)")
+                            .child(
+                                Button::new("prompt-cancel")
+                                    .xsmall()
+                                    .ghost()
+                                    .label(self.t("取消", "Cancel"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.inline_prompt = None;
+                                        cx.notify();
+                                    })),
                             ),
-                        ))
-                        .child(
-                            div()
-                                .flex()
-                                .gap_2()
-                                .child(
-                                    Button::new("clip-paste")
-                                        .xsmall()
-                                        .primary()
-                                        .label(self.t("粘贴到此目录", "Paste Here"))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.paste_clipboard(cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("clip-cancel")
-                                        .xsmall()
-                                        .ghost()
-                                        .label(self.t("取消", "Cancel"))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.clipboard = None;
-                                            cx.notify();
-                                        })),
-                                ),
-                        ),
-                )
-            })
-            // 内联新建/重命名/删除确认条
-            .when_some(self.inline_prompt.clone(), |d, prompt| {
-                let is_delete = matches!(prompt, InlinePrompt::ConfirmDelete { .. });
-                let title = match &prompt {
-                    InlinePrompt::Mkdir => self.t("新建文件夹名称：", "New folder name:").to_string(),
-                    InlinePrompt::Rename { old_name, .. } => {
-                        format!("{} {} ->", self.t("重命名", "Rename"), old_name)
-                    }
-                    InlinePrompt::ConfirmDelete { paths, .. } => {
-                        format!(
-                            "{} {} {}",
-                            self.t("确认永久删除选中的", "Permanently delete"),
-                            paths.len(),
-                            self.t("项？此操作不可撤销。", "item(s)? This cannot be undone.")
-                        )
-                    }
-                };
-                d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .px_4()
-                        .py_2()
-                        .bg(if is_delete {
-                            theme::danger_bg()
-                        } else {
-                            theme::bg_subtle()
-                        })
-                        .border_b_1()
-                        .border_color(theme::border_color())
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if is_delete {
-                                    theme::danger()
-                                } else {
-                                    theme::text_primary()
-                                })
-                                .child(title),
-                        )
-                        .when(!is_delete, |bar| {
-                            bar.child(div().w(px(260.)).child(Input::new(&self.prompt_input).small()))
-                        })
-                        .child(
-                            Button::new("prompt-ok")
-                                .xsmall()
-                                .when(is_delete, |b| b.danger())
-                                .when(!is_delete, |b| b.primary())
-                                .label(self.t("确定", "Confirm"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.confirm_inline_prompt(cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("prompt-cancel")
-                                .xsmall()
-                                .ghost()
-                                .label(self.t("取消", "Cancel"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.inline_prompt = None;
-                                    cx.notify();
-                                })),
-                        ),
-                )
-            })
-            // 表头
+                    )
+                },
+            )
+            // 表头（还原 1.0.0：全选复选框 + 排序箭头）
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .px_4()
-                    .py_1p5()
+                    .gap_3()
+                    .px_5()
+                    .py_2()
+                    .bg(theme::bg_subtle())
                     .border_b_1()
-                    .border_color(theme::border_color())
+                    .border_color(theme::border_subtle())
                     .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(theme::text_muted())
+                    .child({
+                        let all_names = visible_names.clone();
+                        div()
+                            .w(px(20.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .id("chk-select-all")
+                                    .size(px(15.))
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(all_selected, |b| {
+                                        b.border_color(theme::accent_orange())
+                                            .bg(theme::accent_orange())
+                                            .text_color(theme::bg_card())
+                                    })
+                                    .when(!all_selected, |b| {
+                                        b.border_color(theme::border_color())
+                                            .bg(theme::bg_card())
+                                            .hover(|s| s.border_color(theme::accent_orange()))
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if all_selected {
+                                            this.selected_names.clear();
+                                            this.last_selected_name = None;
+                                        } else {
+                                            this.selected_names =
+                                                all_names.iter().cloned().collect();
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .when(all_selected, |b| {
+                                        b.child(Icon::new(IconName::Check).size(px(10.)))
+                                    }),
+                            )
+                    })
                     .child(
                         div()
                             .id("sort-name")
                             .flex_1()
+                            .flex()
+                            .items_center()
+                            .gap_1()
                             .cursor_pointer()
+                            .when(self.sort_key == SortKey::Name, |d| {
+                                d.text_color(theme::text_primary())
+                            })
+                            .hover(|s| s.text_color(theme::text_primary()))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if this.sort_key == SortKey::Name {
                                     this.sort_asc = !this.sort_asc;
@@ -1828,14 +2031,31 @@ impl MainView {
                                 }
                                 cx.notify();
                             }))
-                            .child(self.t("名称", "Name")),
+                            .child(self.t("名称", "Name"))
+                            .when(self.sort_key == SortKey::Name, |d| {
+                                d.child(
+                                    Icon::new(if self.sort_asc {
+                                        IconName::ArrowUp
+                                    } else {
+                                        IconName::ArrowDown
+                                    })
+                                    .size(px(12.)),
+                                )
+                            }),
                     )
                     .child(
                         div()
                             .id("sort-size")
-                            .w(px(110.))
-                            .text_right()
+                            .w(px(96.))
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_1()
                             .cursor_pointer()
+                            .when(self.sort_key == SortKey::Size, |d| {
+                                d.text_color(theme::text_primary())
+                            })
+                            .hover(|s| s.text_color(theme::text_primary()))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if this.sort_key == SortKey::Size {
                                     this.sort_asc = !this.sort_asc;
@@ -1845,14 +2065,31 @@ impl MainView {
                                 }
                                 cx.notify();
                             }))
-                            .child(self.t("大小", "Size")),
+                            .child(self.t("大小", "Size"))
+                            .when(self.sort_key == SortKey::Size, |d| {
+                                d.child(
+                                    Icon::new(if self.sort_asc {
+                                        IconName::ArrowUp
+                                    } else {
+                                        IconName::ArrowDown
+                                    })
+                                    .size(px(12.)),
+                                )
+                            }),
                     )
                     .child(
                         div()
                             .id("sort-time")
-                            .w(px(150.))
-                            .text_right()
+                            .w(px(144.))
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_1()
                             .cursor_pointer()
+                            .when(self.sort_key == SortKey::Time, |d| {
+                                d.text_color(theme::text_primary())
+                            })
+                            .hover(|s| s.text_color(theme::text_primary()))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if this.sort_key == SortKey::Time {
                                     this.sort_asc = !this.sort_asc;
@@ -1862,15 +2099,28 @@ impl MainView {
                                 }
                                 cx.notify();
                             }))
-                            .child(self.t("修改时间", "Modified")),
+                            .child(self.t("修改时间", "Modified"))
+                            .when(self.sort_key == SortKey::Time, |d| {
+                                d.child(
+                                    Icon::new(if self.sort_asc {
+                                        IconName::ArrowUp
+                                    } else {
+                                        IconName::ArrowDown
+                                    })
+                                    .size(px(12.)),
+                                )
+                            }),
                     ),
             )
-            // 文件行列表
+            // 文件行列表（支持复选框直接多选 / Ctrl+点击 / Shift+范围选择）
             .child(
                 div()
                     .id("files-list-scroll")
                     .flex_1()
                     .overflow_y_scroll()
+                    .px_2()
+                    .pt_1()
+                    .pb(px(64.))
                     .when(self.files_loading, |d| {
                         d.child(
                             div()
@@ -1894,10 +2144,19 @@ impl MainView {
                     })
                     .children(visible.into_iter().enumerate().map(|(idx, entry)| {
                         let selected = self.selected_names.contains(&entry.name);
-                        let icon = if entry.is_dir {
-                            IconName::Folder
+                        let ext = entry
+                            .name
+                            .rsplit_once('.')
+                            .map(|(_, e)| e.to_ascii_lowercase())
+                            .unwrap_or_default();
+                        let (icon_name, icon_color) = if entry.is_dir {
+                            (IconName::Folder, theme::text_primary())
+                        } else if matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp" | "gif") {
+                            (IconName::Image, theme::green_image())
+                        } else if ext == "apk" {
+                            (IconName::Package, theme::accent_orange())
                         } else {
-                            IconName::File
+                            (IconName::FileText, theme::text_muted())
                         };
                         let size_str = if entry.is_dir {
                             "—".to_string()
@@ -1905,33 +2164,152 @@ impl MainView {
                             theme::format_size(entry.size)
                         };
                         let time_str = theme::format_mtime(entry.mtime, tz);
-                        let entry_click = entry.clone();
+                        let entry_down = entry.clone();
+                        let entry_chk_name = entry.name.clone();
+                        let row_names_down = visible_names.clone();
+                        let row_names_move = visible_names.clone();
 
                         div()
                             .id(SharedString::from(format!("frow-{}", idx)))
                             .flex()
                             .items_center()
-                            .px_4()
-                            .h(px(34.))
+                            .gap_3()
+                            .px_3()
+                            .h(px(36.))
+                            .rounded_lg()
                             .cursor_pointer()
                             .when(selected, |r| r.bg(theme::bg_selected()))
-                            .hover(|s| s.bg(theme::bg_subtle()))
-                            .on_click(cx.listener(move |this, ev: &ClickEvent, _win, cx| {
-                                if ev.click_count() >= 2 {
-                                    this.open_or_download_entry(&entry_click, cx);
-                                    return;
-                                }
-                                let multi = ev.modifiers().control || ev.modifiers().platform;
-                                if multi {
-                                    if !this.selected_names.remove(&entry_click.name) {
-                                        this.selected_names.insert(entry_click.name.clone());
+                            .when(!selected, |r| r.hover(|s| s.bg(theme::bg_subtle())))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, _win, cx| {
+                                    if ev.click_count >= 2 {
+                                        this.drag_select_anchor = None;
+                                        this.drag_select_moved = false;
+                                        this.open_or_download_entry(&entry_down, cx);
+                                        return;
                                     }
-                                } else {
-                                    this.selected_names.clear();
-                                    this.selected_names.insert(entry_click.name.clone());
-                                }
-                                cx.notify();
-                            }))
+                                    let mods = ev.modifiers;
+                                    this.drag_select_anchor = Some(idx);
+                                    this.drag_select_moved = false;
+                                    if mods.shift {
+                                        if let Some(anchor) = this.last_selected_name.as_deref() {
+                                            if let (Some(a), Some(b)) = (
+                                                row_names_down.iter().position(|n| n == anchor),
+                                                row_names_down
+                                                    .iter()
+                                                    .position(|n| n == &entry_down.name),
+                                            ) {
+                                                let (lo, hi) =
+                                                    if a <= b { (a, b) } else { (b, a) };
+                                                if !(mods.control || mods.platform) {
+                                                    this.selected_names.clear();
+                                                }
+                                                for name in &row_names_down[lo..=hi] {
+                                                    this.selected_names.insert(name.clone());
+                                                }
+                                                this.drag_select_base = this.selected_names.clone();
+                                                cx.notify();
+                                                return;
+                                            }
+                                        }
+                                        this.selected_names.insert(entry_down.name.clone());
+                                        this.drag_select_base = this.selected_names.clone();
+                                        this.last_selected_name = Some(entry_down.name.clone());
+                                    } else if mods.control || mods.platform {
+                                        if !this.selected_names.remove(&entry_down.name) {
+                                            this.selected_names.insert(entry_down.name.clone());
+                                        }
+                                        this.drag_select_base = this.selected_names.clone();
+                                        this.last_selected_name = Some(entry_down.name.clone());
+                                    } else {
+                                        this.selected_names.clear();
+                                        this.selected_names.insert(entry_down.name.clone());
+                                        this.drag_select_base.clear();
+                                        this.last_selected_name = Some(entry_down.name.clone());
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .on_mouse_move(cx.listener(
+                                move |this, ev: &MouseMoveEvent, _win, cx| {
+                                    if ev.pressed_button != Some(MouseButton::Left) {
+                                        return;
+                                    }
+                                    let Some(anchor) = this.drag_select_anchor else {
+                                        return;
+                                    };
+                                    if idx != anchor || this.drag_select_moved {
+                                        this.drag_select_moved = true;
+                                        let (lo, hi) = if anchor <= idx {
+                                            (anchor, idx)
+                                        } else {
+                                            (idx, anchor)
+                                        };
+                                        let mut next = this.drag_select_base.clone();
+                                        for name in &row_names_move[lo..=hi] {
+                                            next.insert(name.clone());
+                                        }
+                                        if next != this.selected_names {
+                                            this.selected_names = next;
+                                            if let Some(cur) = row_names_move.get(idx) {
+                                                this.last_selected_name = Some(cur.clone());
+                                            }
+                                            cx.notify();
+                                        }
+                                    }
+                                },
+                            ))
+                            // 行内多选复选框（直接勾选即可多选）
+                            .child(
+                                div()
+                                    .w(px(20.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("fchk-{}", idx)))
+                                            .size(px(15.))
+                                            .rounded(px(4.))
+                                            .border_1()
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .when(selected, |b| {
+                                                b.border_color(theme::accent_orange())
+                                                    .bg(theme::accent_orange())
+                                                    .text_color(theme::bg_card())
+                                            })
+                                            .when(!selected, |b| {
+                                                b.border_color(theme::border_color())
+                                                    .bg(theme::bg_card())
+                                                    .hover(|s| {
+                                                        s.border_color(theme::accent_orange())
+                                                    })
+                                            })
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(cx.listener(
+                                                move |this, _ev: &ClickEvent, _win, cx| {
+                                                    cx.stop_propagation();
+                                                    if !this.selected_names.remove(&entry_chk_name)
+                                                    {
+                                                        this.selected_names
+                                                            .insert(entry_chk_name.clone());
+                                                    }
+                                                    this.last_selected_name =
+                                                        Some(entry_chk_name.clone());
+                                                    cx.notify();
+                                                },
+                                            ))
+                                            .when(selected, |b| {
+                                                b.child(Icon::new(IconName::Check).size(px(10.)))
+                                            }),
+                                    ),
+                            )
                             .child(
                                 div()
                                     .flex_1()
@@ -1939,10 +2317,19 @@ impl MainView {
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .child(icon)
+                                    .child(
+                                        div()
+                                            .text_color(icon_color)
+                                            .flex()
+                                            .items_center()
+                                            .child(Icon::new(icon_name).size(px(16.))),
+                                    )
                                     .child(
                                         div()
                                             .text_xs()
+                                            .when(entry.is_dir, |d| {
+                                                d.font_weight(FontWeight::MEDIUM)
+                                            })
                                             .text_color(theme::text_primary())
                                             .truncate()
                                             .child(entry.name),
@@ -1950,7 +2337,7 @@ impl MainView {
                             )
                             .child(
                                 div()
-                                    .w(px(110.))
+                                    .w(px(96.))
                                     .text_right()
                                     .text_xs()
                                     .text_color(theme::text_muted())
@@ -1958,7 +2345,7 @@ impl MainView {
                             )
                             .child(
                                 div()
-                                    .w(px(150.))
+                                    .w(px(144.))
                                     .text_right()
                                     .text_xs()
                                     .text_color(theme::text_muted())
@@ -1966,11 +2353,395 @@ impl MainView {
                             )
                     })),
             )
-            // 底部统计条
+            // 底部居中玻璃质感浮动菜单栏（统一承载：删除确认 / 多选操作 / 剪贴板粘贴，并拦截鼠标事件防止透传到文件列表）
+            .when(
+                matches!(self.inline_prompt, Some(InlinePrompt::ConfirmDelete { .. }))
+                    || sel_count > 0
+                    || self.clipboard.is_some(),
+                |d| {
+                    let confirm_delete_count = match &self.inline_prompt {
+                        Some(InlinePrompt::ConfirmDelete { paths, .. }) => Some(paths.len()),
+                        _ => None,
+                    };
+                    let clipboard_snap = self.clipboard.clone();
+
+                    d.child(
+                        div()
+                            .absolute()
+                            .bottom(px(36.))
+                            .left_0()
+                            .right_0()
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .id("float-action-bar")
+                                    .occlude()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_mouse_up(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_mouse_move(|_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .py_1p5()
+                                    .pl_3p5()
+                                    .pr_2()
+                                    .rounded_xl()
+                                    .bg(theme::glass_bar_bg())
+                                    .border_1()
+                                    .border_color(theme::glass_bar_border())
+                                    .shadow_xl()
+                                    .text_color(theme::bg_card())
+                                    // 优先级 1：删除确认模式
+                                    .when_some(confirm_delete_count, |bar, del_n| {
+                                        bar.child(
+                                            div()
+                                                .mr_1()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(if self.lang == Lang::En {
+                                                    format!("Delete {} item(s)?", del_n)
+                                                } else {
+                                                    format!("确认永久删除 {} 项？", del_n)
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .mx_1()
+                                                .h(px(16.))
+                                                .w(px(1.))
+                                                .bg(theme::white_alpha(0.18)),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("float-del-confirm")
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .h(px(28.))
+                                                .px_2p5()
+                                                .rounded(px(7.))
+                                                .bg(theme::danger())
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::bg_card())
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.confirm_inline_prompt(cx);
+                                                }))
+                                                .child(Icon::new(IconName::Trash).size(px(14.)))
+                                                .child(self.t("确认删除", "Delete")),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("float-del-cancel")
+                                                .flex()
+                                                .items_center()
+                                                .h(px(28.))
+                                                .px_2()
+                                                .rounded_md()
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme::white_alpha(0.85))
+                                                .hover(|s| {
+                                                    s.bg(theme::white_alpha(0.16))
+                                                        .text_color(theme::bg_card())
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.inline_prompt = None;
+                                                    cx.notify();
+                                                }))
+                                                .child(self.t("取消", "Cancel")),
+                                        )
+                                    })
+                                    // 优先级 2：剪贴板粘贴模式（复制/剪切后直接显示，简单直达）
+                                    .when(
+                                        confirm_delete_count.is_none()
+                                            && clipboard_snap.is_some()
+                                            && sel_count == 0,
+                                        |bar| {
+                                            bar.when_some(clipboard_snap.clone(), |b, clip| {
+                                                b.child(
+                                                    div()
+                                                        .mr_1()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .child(format!(
+                                                            "{} {} {}",
+                                                            if clip.is_cut {
+                                                                self.t("已剪切", "Cut")
+                                                            } else {
+                                                                self.t("已复制", "Copied")
+                                                            },
+                                                            clip.sources.len(),
+                                                            self.t("项", "item(s)")
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .mx_1()
+                                                        .h(px(16.))
+                                                        .w(px(1.))
+                                                        .bg(theme::white_alpha(0.18)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("float-paste")
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1()
+                                                        .h(px(28.))
+                                                        .px_2p5()
+                                                        .rounded(px(7.))
+                                                        .bg(theme::accent_orange())
+                                                        .hover(|s| {
+                                                            s.bg(theme::accent_orange_hover())
+                                                        })
+                                                        .cursor_pointer()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme::bg_card())
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.paste_clipboard(cx);
+                                                        }))
+                                                        .child(
+                                                            self.t("粘贴到此目录", "Paste Here"),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("float-clip-cancel")
+                                                        .flex()
+                                                        .items_center()
+                                                        .h(px(28.))
+                                                        .px_2()
+                                                        .rounded_md()
+                                                        .cursor_pointer()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme::white_alpha(0.85))
+                                                        .hover(|s| {
+                                                            s.bg(theme::white_alpha(0.16))
+                                                                .text_color(theme::bg_card())
+                                                        })
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.clipboard = None;
+                                                            cx.notify();
+                                                        }))
+                                                        .child(self.t("取消", "Cancel")),
+                                                )
+                                            })
+                                        },
+                                    )
+                                    // 优先级 3：多选操作模式
+                                    .when(
+                                        confirm_delete_count.is_none() && sel_count > 0,
+                                        |bar| {
+                                            bar.child(
+                                                div()
+                                                    .mr_1()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child(if self.lang == Lang::En {
+                                                        format!("{} selected", sel_count)
+                                                    } else {
+                                                        format!("已选 {} 项", sel_count)
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .mx_1()
+                                                    .h(px(16.))
+                                                    .w(px(1.))
+                                                    .bg(theme::white_alpha(0.18)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("float-dl")
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .h(px(28.))
+                                                    .px_2p5()
+                                                    .rounded(px(7.))
+                                                    .bg(theme::accent_orange())
+                                                    .hover(|s| s.bg(theme::accent_orange_hover()))
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme::bg_card())
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        let paths: Vec<String> = this
+                                                            .entries
+                                                            .iter()
+                                                            .filter(|e| {
+                                                                !e.is_dir
+                                                                    && this
+                                                                        .selected_names
+                                                                        .contains(&e.name)
+                                                            })
+                                                            .map(|e| remote_join(&this.cwd, &e.name))
+                                                            .collect();
+                                                        if !paths.is_empty() {
+                                                            this.enqueue_download_paths(paths, cx);
+                                                        }
+                                                    }))
+                                                    .child(
+                                                        Icon::new(IconName::ArrowDownToLine)
+                                                            .size(px(14.)),
+                                                    )
+                                                    .child(self.t("下载", "Download")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("float-copy")
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .h(px(28.))
+                                                    .px_2()
+                                                    .rounded_md()
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme::white_alpha(0.9))
+                                                    .hover(|s| {
+                                                        s.bg(theme::white_alpha(0.16))
+                                                            .text_color(theme::bg_card())
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.set_clipboard_selected(false, cx);
+                                                    }))
+                                                    .child(Icon::new(IconName::Copy).size(px(14.)))
+                                                    .child(self.t("复制", "Copy")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("float-cut")
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .h(px(28.))
+                                                    .px_2()
+                                                    .rounded_md()
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme::white_alpha(0.9))
+                                                    .hover(|s| {
+                                                        s.bg(theme::white_alpha(0.16))
+                                                            .text_color(theme::bg_card())
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.set_clipboard_selected(true, cx);
+                                                    }))
+                                                    .child(
+                                                        Icon::new(IconName::Scissors).size(px(14.)),
+                                                    )
+                                                    .child(self.t("剪切", "Cut")),
+                                            )
+                                            .when_some(single_entry, |bar, entry| {
+                                                bar.child(
+                                                    div()
+                                                        .id("float-rename")
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1()
+                                                        .h(px(28.))
+                                                        .px_2()
+                                                        .rounded_md()
+                                                        .cursor_pointer()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme::white_alpha(0.9))
+                                                        .hover(|s| {
+                                                            s.bg(theme::white_alpha(0.16))
+                                                                .text_color(theme::bg_card())
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, win, cx| {
+                                                                this.start_rename(&entry, win, cx);
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            Icon::new(IconName::Pencil)
+                                                                .size(px(14.)),
+                                                        )
+                                                        .child(self.t("重命名", "Rename")),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .id("float-delete")
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .h(px(28.))
+                                                    .px_2()
+                                                    .rounded_md()
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme::white_alpha(0.9))
+                                                    .hover(|s| {
+                                                        s.bg(theme::danger())
+                                                            .text_color(theme::bg_card())
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.start_delete_selected(cx);
+                                                    }))
+                                                    .child(Icon::new(IconName::Trash).size(px(14.)))
+                                                    .child(self.t("删除", "Delete")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .mx_1()
+                                                    .h(px(16.))
+                                                    .w(px(1.))
+                                                    .bg(theme::white_alpha(0.18)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("float-clear-sel")
+                                                    .size(px(28.))
+                                                    .rounded_md()
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_color(theme::white_alpha(0.75))
+                                                    .hover(|s| {
+                                                        s.bg(theme::white_alpha(0.16))
+                                                            .text_color(theme::bg_card())
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.selected_names.clear();
+                                                        this.last_selected_name = None;
+                                                        cx.notify();
+                                                    }))
+                                                    .child(Icon::new(IconName::X).size(px(14.))),
+                                            )
+                                        },
+                                    ),
+                            ),
+                    )
+                },
+            )
+            // 底部统计条（29px + 卡片底部 1px 边框 = 30px，与左侧底部分隔线精确对齐）
             .child(
                 div()
+                    .h(px(29.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
                     .px_4()
-                    .py_1p5()
                     .border_t_1()
                     .border_color(theme::border_color())
                     .text_xs()
@@ -1991,6 +2762,7 @@ impl MainView {
             .filter(|a| q.is_empty() || a.package_name.to_ascii_lowercase().contains(&q))
             .cloned()
             .collect();
+        let total_apps = filtered.len();
 
         div()
             .flex()
@@ -2002,10 +2774,10 @@ impl MainView {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .px_4()
+                    .px_5()
                     .py_2p5()
                     .border_b_1()
-                    .border_color(theme::border_color())
+                    .border_color(theme::border_subtle())
                     .child(div().flex_1().child(Input::new(&self.app_search_input).small()))
                     .child(
                         Button::new("apps-refresh")
@@ -2029,11 +2801,11 @@ impl MainView {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .px_4()
+                        .px_5()
                         .py_2()
                         .bg(theme::bg_selected())
                         .border_b_1()
-                        .border_color(theme::border_color())
+                        .border_color(theme::border_subtle())
                         .text_xs()
                         .child(format!("{} · {:?}", prog.apk_name, prog.phase))
                         .child(format!("{}%", prog.percent)),
@@ -2044,6 +2816,11 @@ impl MainView {
                     .id("apps-scroll")
                     .flex_1()
                     .overflow_y_scroll()
+                    .px_3()
+                    .py_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
                     .when(self.apps_loading, |d| {
                         d.child(
                             div()
@@ -2053,10 +2830,37 @@ impl MainView {
                                 .child(self.t("正在加载已安装应用...", "Loading installed apps...")),
                         )
                     })
+                    .when(!self.apps_loading && filtered.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .p_8()
+                                .text_center()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .child(self.t("未找到匹配应用", "No matching apps found")),
+                        )
+                    })
                     .children(filtered.into_iter().enumerate().map(|(i, app)| {
                         let pkg = app.package_name.clone();
+                        let icon_key = format!("{}@{}", pkg, app.version_code);
+                        let app_icon = self.app_icons.get(&icon_key).and_then(|o| o.clone());
+                        let (mono_bg, mono_fg) = theme::app_monogram_colors(&pkg);
+                        let short_name = pkg
+                            .rsplit('.')
+                            .find(|s| !s.is_empty() && *s != "android" && *s != "app")
+                            .unwrap_or(&pkg)
+                            .to_string();
+                        let initial = short_name
+                            .chars()
+                            .next()
+                            .map(|c| c.to_ascii_uppercase().to_string())
+                            .unwrap_or_else(|| "A".to_string());
                         let expanded = self.expanded_app.as_deref() == Some(pkg.as_str());
                         let detail = self.app_details.get(&pkg).cloned();
+                        let is_pending_clear = self.pending_app_danger.as_ref()
+                            == Some(&(pkg.clone(), "clear"));
+                        let is_pending_uninst = self.pending_app_danger.as_ref()
+                            == Some(&(pkg.clone(), "uninstall"));
                         let pkg_toggle = pkg.clone();
                         let pkg_launch = pkg.clone();
                         let pkg_stop = pkg.clone();
@@ -2067,95 +2871,297 @@ impl MainView {
                         div()
                             .flex()
                             .flex_col()
-                            .border_b_1()
-                            .border_color(theme::bg_subtle())
+                            .rounded_lg()
+                            .border_1()
+                            .when(expanded, |c| {
+                                c.border_color(theme::border_color()).bg(theme::bg_subtle())
+                            })
+                            .when(!expanded, |c| {
+                                c.border_color(gpui_kit::transparent_black())
+                            })
                             .child(
                                 div()
                                     .id(SharedString::from(format!("app-row-{}", i)))
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .px_4()
+                                    .gap_3()
+                                    .px_3()
                                     .py_2()
+                                    .rounded_lg()
                                     .cursor_pointer()
                                     .hover(|s| s.bg(theme::bg_subtle()))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.toggle_app_detail(pkg_toggle.clone(), cx);
                                     }))
+                                    // 左侧：真实应用图标（或柔和首字母徽章）+ 包名与版本徽标
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap_2()
-                                            .child(IconName::Package)
+                                            .gap_3()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .child(match app_icon {
+                                                Some(icon_img) => div()
+                                                    .size(px(34.))
+                                                    .flex_shrink_0()
+                                                    .rounded(px(9.))
+                                                    .overflow_hidden()
+                                                    .border_1()
+                                                    .border_color(theme::border_subtle())
+                                                    .bg(theme::bg_card())
+                                                    .child(img(icon_img).size_full()),
+                                                None => div()
+                                                    .size(px(34.))
+                                                    .flex_shrink_0()
+                                                    .rounded(px(9.))
+                                                    .bg(mono_bg)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(mono_fg)
+                                                    .child(initial),
+                                            })
                                             .child(
                                                 div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_2()
+                                                            .min_w_0()
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_weight(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(
+                                                                        theme::text_primary(),
+                                                                    )
+                                                                    .truncate()
+                                                                    .child(pkg.clone()),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex_shrink_0()
+                                                                    .px_1p5()
+                                                                    .rounded_md()
+                                                                    .bg(theme::bg_pill())
+                                                                    .text_xs()
+                                                                    .text_color(theme::text_muted())
+                                                                    .child(format!(
+                                                                        "v{}",
+                                                                        app.version_code
+                                                                    )),
+                                                            ),
+                                                    ),
+                                            ),
+                                    )
+                                    // 右侧：重新设计的分组胶囊操作栏（日常操作 | 危险操作）
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .flex_shrink_0()
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            // 1. 启动（白底描边主操作，悬停亮信号橙）
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!("a-run-{}", i)))
+                                                    .h(px(28.))
+                                                    .px_2p5()
+                                                    .rounded_lg()
+                                                    .border_1()
+                                                    .border_color(theme::border_color())
+                                                    .bg(theme::bg_card())
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
                                                     .text_xs()
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(theme::text_primary())
-                                                    .child(pkg.clone()),
+                                                    .hover(|s| {
+                                                        s.border_color(theme::accent_orange())
+                                                            .bg(theme::bg_selected())
+                                                            .text_color(theme::accent_orange())
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.run_app_action(
+                                                            pkg_launch.clone(),
+                                                            "launch",
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child(Icon::new(IconName::Play).size(px(12.)))
+                                                    .child(self.t("启动", "Launch")),
                                             )
+                                            // 2. 强停
                                             .child(
                                                 div()
+                                                    .id(SharedString::from(format!("a-stp-{}", i)))
+                                                    .h(px(28.))
+                                                    .px_2p5()
+                                                    .rounded_lg()
+                                                    .bg(theme::bg_subtle())
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
                                                     .text_xs()
-                                                    .text_color(theme::text_muted())
-                                                    .child(format!("v{}", app.version_code)),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .child(
-                                                Button::new(SharedString::from(format!("a-run-{}", i)))
-                                                    .xsmall()
-                                                    .ghost()
-                                                    .label(self.t("启动", "Launch"))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme::text_secondary())
+                                                    .hover(|s| {
+                                                        s.bg(theme::bg_pill())
+                                                            .text_color(theme::text_primary())
+                                                    })
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         cx.stop_propagation();
-                                                        this.run_app_action(pkg_launch.clone(), "launch", cx);
-                                                    })),
+                                                        this.run_app_action(
+                                                            pkg_stop.clone(),
+                                                            "stop",
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child(
+                                                        Icon::new(IconName::CircleStop)
+                                                            .size(px(13.)),
+                                                    )
+                                                    .child(self.t("强停", "Stop")),
                                             )
+                                            // 3. 提取 APK
                                             .child(
-                                                Button::new(SharedString::from(format!("a-stp-{}", i)))
-                                                    .xsmall()
-                                                    .ghost()
-                                                    .label(self.t("强停", "Stop"))
+                                                div()
+                                                    .id(SharedString::from(format!("a-apk-{}", i)))
+                                                    .h(px(28.))
+                                                    .px_2p5()
+                                                    .rounded_lg()
+                                                    .bg(theme::bg_subtle())
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme::text_secondary())
+                                                    .hover(|s| {
+                                                        s.bg(theme::bg_pill())
+                                                            .text_color(theme::text_primary())
+                                                    })
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         cx.stop_propagation();
-                                                        this.run_app_action(pkg_stop.clone(), "stop", cx);
-                                                    })),
+                                                        this.run_app_action(
+                                                            pkg_pull.clone(),
+                                                            "pull",
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child(
+                                                        Icon::new(IconName::Download).size(px(13.)),
+                                                    )
+                                                    .child(self.t("提取", "APK")),
                                             )
+                                            // 分隔线
                                             .child(
-                                                Button::new(SharedString::from(format!("a-apk-{}", i)))
-                                                    .xsmall()
-                                                    .ghost()
-                                                    .label(self.t("提取 APK", "Pull APK"))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.run_app_action(pkg_pull.clone(), "pull", cx);
-                                                    })),
+                                                div()
+                                                    .mx_0p5()
+                                                    .h(px(16.))
+                                                    .w(px(1.))
+                                                    .bg(theme::border_subtle()),
                                             )
+                                            // 4. 清数据（默认克制，悬停/待确认高亮）
                                             .child(
-                                                Button::new(SharedString::from(format!("a-clr-{}", i)))
-                                                    .xsmall()
-                                                    .ghost()
-                                                    .label(self.t("清数据", "Clear"))
+                                                div()
+                                                    .id(SharedString::from(format!("a-clr-{}", i)))
+                                                    .h(px(28.))
+                                                    .px_2p5()
+                                                    .rounded_lg()
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .when(is_pending_clear, |b| {
+                                                        b.bg(theme::danger())
+                                                            .text_color(theme::bg_card())
+                                                    })
+                                                    .when(!is_pending_clear, |b| {
+                                                        b.text_color(theme::text_secondary())
+                                                            .hover(|s| {
+                                                                s.bg(theme::danger_bg())
+                                                                    .text_color(theme::danger())
+                                                            })
+                                                    })
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         cx.stop_propagation();
-                                                        this.run_app_action(pkg_clear.clone(), "clear", cx);
-                                                    })),
+                                                        this.run_app_action(
+                                                            pkg_clear.clone(),
+                                                            "clear",
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child(
+                                                        Icon::new(IconName::Eraser).size(px(13.)),
+                                                    )
+                                                    .child(if is_pending_clear {
+                                                        self.t("确认清空", "Confirm")
+                                                    } else {
+                                                        self.t("清数据", "Clear")
+                                                    }),
                                             )
+                                            // 5. 卸载（默认克制，悬停/待确认显红）
                                             .child(
-                                                Button::new(SharedString::from(format!("a-del-{}", i)))
-                                                    .xsmall()
-                                                    .danger()
-                                                    .label(self.t("卸载", "Uninstall"))
+                                                div()
+                                                    .id(SharedString::from(format!("a-del-{}", i)))
+                                                    .h(px(28.))
+                                                    .px_2p5()
+                                                    .rounded_lg()
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .when(is_pending_uninst, |b| {
+                                                        b.bg(theme::danger())
+                                                            .text_color(theme::bg_card())
+                                                    })
+                                                    .when(!is_pending_uninst, |b| {
+                                                        b.text_color(theme::text_muted()).hover(
+                                                            |s| {
+                                                                s.bg(theme::danger())
+                                                                    .text_color(theme::bg_card())
+                                                            },
+                                                        )
+                                                    })
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         cx.stop_propagation();
-                                                        this.run_app_action(pkg_uninst.clone(), "uninstall", cx);
-                                                    })),
+                                                        this.run_app_action(
+                                                            pkg_uninst.clone(),
+                                                            "uninstall",
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child(Icon::new(IconName::Trash).size(px(13.)))
+                                                    .child(if is_pending_uninst {
+                                                        self.t("确认卸载", "Confirm")
+                                                    } else {
+                                                        self.t("卸载", "Uninstall")
+                                                    }),
                                             ),
                                     ),
                             )
@@ -2172,15 +3178,35 @@ impl MainView {
                                 };
                                 row.child(
                                     div()
-                                        .px_6()
-                                        .py_2()
-                                        .bg(theme::bg_subtle())
+                                        .px_4()
+                                        .pb_2p5()
+                                        .pt_1()
+                                        .border_t_1()
+                                        .border_color(theme::border_subtle())
                                         .text_xs()
                                         .text_color(theme::text_secondary())
                                         .child(info_text),
                                 )
                             })
                     })),
+            )
+            // 底部统计条（与左侧底部分隔线对齐同一水平线）
+            .child(
+                div()
+                    .h(px(29.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .px_4()
+                    .border_t_1()
+                    .border_color(theme::border_color())
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child(if self.lang == Lang::En {
+                        format!("{} apps", total_apps)
+                    } else {
+                        format!("共 {} 个应用", total_apps)
+                    }),
             )
     }
 
@@ -2340,185 +3366,447 @@ impl MainView {
             )
     }
 
+    /// 1.0.0 风格：左侧设备栏底部内嵌传输队列卡片（宽度跟随左侧栏，不挤压右侧文件区）。
+    fn render_transfer_queue_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let has_finished = self
+            .transfer_snap
+            .tasks
+            .iter()
+            .any(|t| t.status.is_terminal());
+
+        div()
+            .mt_2()
+            .max_h(px(280.))
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .rounded(px(10.))
+            .bg(theme::bg_card())
+            .border_1()
+            .border_color(theme::border_color())
+            .shadow_xs()
+            // 头部：传输队列 + 清除 + 关闭
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .px_2p5()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(theme::border_subtle())
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text_primary())
+                            .child(self.t("传输队列", "Transfer Queue")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .id("tq-clear")
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .text_xs()
+                                    .when(has_finished, |b| {
+                                        b.cursor_pointer()
+                                            .text_color(theme::text_secondary())
+                                            .hover(|s| {
+                                                s.bg(theme::bg_pill())
+                                                    .text_color(theme::text_primary())
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.transfer_snap =
+                                                    this.core.transfer.clear_finished();
+                                                cx.notify();
+                                            }))
+                                    })
+                                    .when(!has_finished, |b| b.text_color(theme::text_muted()))
+                                    .child(self.t("清除", "Clear")),
+                            )
+                            .child(
+                                div()
+                                    .id("tq-close")
+                                    .size(px(22.))
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(theme::text_muted())
+                                    .hover(|s| {
+                                        s.bg(theme::bg_pill())
+                                            .text_color(theme::text_primary())
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.transfer_open = false;
+                                        this.transfer_pinned = false;
+                                        cx.notify();
+                                    }))
+                                    .child(Icon::new(IconName::X).size(px(13.))),
+                            ),
+                    ),
+            )
+            // 任务卡片列表
+            .child(
+                div()
+                    .id("transfer-scroll")
+                    .flex_1()
+                    .min_h(px(72.))
+                    .overflow_y_scroll()
+                    .p_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .when(self.transfer_snap.tasks.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .py_5()
+                                .text_center()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .child(self.t("暂无传输任务", "No transfer tasks")),
+                        )
+                    })
+                    .children(self.transfer_snap.tasks.iter().rev().map(|task| {
+                        let id_cancel = task.id.clone();
+                        let id_retry = task.id.clone();
+                        let is_done = task.status == TransferStatus::Done;
+                        let (dir_icon, dir_color) = match task.direction {
+                            Direction::Push => (IconName::ArrowUpFromLine, theme::accent_orange()),
+                            Direction::Pull => (IconName::ArrowDownToLine, theme::green_image()),
+                            Direction::Copy => (IconName::Copy, theme::accent_orange()),
+                            Direction::Move => (IconName::Scissors, theme::accent_orange()),
+                        };
+                        let pct: Option<u32> = if is_done {
+                            Some(100)
+                        } else {
+                            task.total_bytes.filter(|&t| t > 0).map(|t| {
+                                ((task.done_bytes as f64 / t as f64) * 100.0)
+                                    .clamp(0.0, 100.0)
+                                    .round() as u32
+                            })
+                        };
+                        let name = task
+                            .src
+                            .rsplit(['/', '\\'])
+                            .next()
+                            .unwrap_or(&task.src)
+                            .to_string();
+                        let status_label = match (task.direction, task.status) {
+                            (_, TransferStatus::Queued) => self.t("排队中", "Queued"),
+                            (Direction::Copy, TransferStatus::Running) => self.t("复制中", "Copying"),
+                            (Direction::Move, TransferStatus::Running) => self.t("移动中", "Moving"),
+                            (_, TransferStatus::Running) => self.t("传输中", "Running"),
+                            (_, TransferStatus::Done) => self.t("已完成", "Done"),
+                            (_, TransferStatus::Failed) => self.t("失败", "Failed"),
+                            (_, TransferStatus::Canceled) => self.t("已取消", "Canceled"),
+                        };
+                        let progress_text = match pct {
+                            Some(p) => format!("{}%", p),
+                            None => theme::format_size(task.done_bytes),
+                        };
+                        let serial_tail = theme::serial_tail(&task.serial).to_string();
+                        let time_str = theme::format_transfer_time(
+                            task.finished_at.unwrap_or(task.created_at),
+                            self.tz_offset_minutes,
+                        );
+                        let duration_str = task.finished_at.map(|fin| {
+                            let start = task.started_at.unwrap_or(task.created_at);
+                            let elapsed = fin.saturating_sub(start);
+                            if self.lang == Lang::En {
+                                theme::format_duration_ms(elapsed)
+                            } else {
+                                format!("用时 {}", theme::format_duration_ms(elapsed))
+                            }
+                        });
+                        let err_msg = task
+                            .error
+                            .as_deref()
+                            .map(|c| error_text(self.lang, c).to_string());
+                        let can_cancel = matches!(
+                            task.status,
+                            TransferStatus::Queued | TransferStatus::Running
+                        );
+                        let can_retry = matches!(
+                            task.status,
+                            TransferStatus::Failed | TransferStatus::Canceled
+                        );
+
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .rounded_lg()
+                            .bg(theme::bg_subtle())
+                            .px_2p5()
+                            .py_2()
+                            .text_xs()
+                            // 行1：方向图标 + 文件名 + 取消/重试按钮
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .text_color(dir_color)
+                                            .child(Icon::new(dir_icon).size(px(13.))),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::text_primary())
+                                            .child(name),
+                                    )
+                                    .when(can_cancel, |row| {
+                                        row.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "tc-{}",
+                                                    task.id
+                                                )))
+                                                .p_0p5()
+                                                .rounded_sm()
+                                                .cursor_pointer()
+                                                .text_color(theme::text_secondary())
+                                                .hover(|s| {
+                                                    s.bg(theme::bg_pill())
+                                                        .text_color(theme::text_primary())
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.core.transfer.cancel(&id_cancel);
+                                                    cx.notify();
+                                                }))
+                                                .child(Icon::new(IconName::Ban).size(px(13.))),
+                                        )
+                                    })
+                                    .when(can_retry, |row| {
+                                        row.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "tr-{}",
+                                                    task.id
+                                                )))
+                                                .p_0p5()
+                                                .rounded_sm()
+                                                .cursor_pointer()
+                                                .text_color(theme::text_secondary())
+                                                .hover(|s| {
+                                                    s.bg(theme::bg_pill())
+                                                        .text_color(theme::text_primary())
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.core.transfer.retry(&id_retry);
+                                                    cx.notify();
+                                                }))
+                                                .child(
+                                                    Icon::new(IconName::RefreshCw).size(px(13.)),
+                                                ),
+                                        )
+                                    }),
+                            )
+                            // 行2：细进度条（已完成绿色，传输中工业信号橙）
+                            .when_some(pct, |card, p| {
+                                card.child(
+                                    div()
+                                        .h(px(4.))
+                                        .w_full()
+                                        .overflow_hidden()
+                                        .rounded_full()
+                                        .bg(theme::border_color())
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .rounded_full()
+                                                .w(relative(p as f32 / 100.0))
+                                                .bg(if is_done {
+                                                    theme::green_done()
+                                                } else {
+                                                    theme::accent_orange()
+                                                }),
+                                        ),
+                                )
+                            })
+                            // 行3：设备尾号 · 状态 · 百分比
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child(serial_tail)
+                                    .child(status_label)
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .text_right()
+                                            .child(progress_text),
+                                    ),
+                            )
+                            // 行4：记录时间 · 传输用时
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child(time_str)
+                                    .when_some(duration_str, |row, dur| row.child(dur)),
+                            )
+                            // 失败错误提示
+                            .when_some(err_msg, |card, msg| {
+                                card.child(
+                                    div()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(theme::danger())
+                                        .child(msg),
+                                )
+                            })
+                    })),
+            )
+    }
+
     fn render_transfer_dock(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let running = self.transfer_snap.running;
         let queued = self.transfer_snap.queued;
-        let summary = if running + queued > 0 {
-            format!(
-                "{} {} · {} {}",
-                self.t("进行中", "Running"),
-                running,
-                self.t("排队", "Queued"),
-                queued
-            )
+        let active_jobs = running + queued;
+        let total_tasks = self.transfer_snap.tasks.len();
+
+        let active_pct: Option<u32> = if active_jobs > 0 {
+            let mut sum_done = 0u64;
+            let mut sum_total = 0u64;
+            for t in &self.transfer_snap.tasks {
+                if matches!(t.status, TransferStatus::Running | TransferStatus::Queued) {
+                    if let Some(tot) = t.total_bytes.filter(|&v| v > 0) {
+                        sum_done += t.done_bytes.min(tot);
+                        sum_total += tot;
+                    }
+                }
+            }
+            if sum_total > 0 {
+                Some(((sum_done as f64 / sum_total as f64) * 100.0).round() as u32)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let left_label = if active_jobs > 0 {
+            if self.lang == Lang::En {
+                format!("{} running · {} queued", running, queued)
+            } else {
+                format!("传输中 {} · 排队 {}", running, queued)
+            }
+        } else if total_tasks > 0 {
+            if self.lang == Lang::En {
+                format!("Transfers ({})", total_tasks)
+            } else {
+                format!("传输队列 ({})", total_tasks)
+            }
+        } else {
+            self.t("传输队列", "Transfers").to_string()
+        };
+
+        let right_summary = if active_jobs > 0 {
+            if self.lang == Lang::En {
+                format!("{} running · {} queued", running, queued)
+            } else {
+                format!("传输中 {} · 排队 {}", running, queued)
+            }
         } else {
             self.t("传输空闲", "Idle").to_string()
         };
 
         div()
             .flex()
-            .flex_col()
-            .border_t_1()
-            .border_color(theme::border_color())
+            .items_center()
+            .justify_between()
+            .px_3p5()
+            .h(px(36.))
             .bg(theme::bg_shell())
-            .when(self.transfer_open, |dock| {
-                dock.child(
-                    div()
-                        .h(px(190.))
-                        .bg(theme::bg_card())
-                        .border_b_1()
-                        .border_color(theme::border_color())
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .px_4()
-                                .py_1p5()
-                                .border_b_1()
-                                .border_color(theme::border_color())
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(self.t("传输队列", "Transfer Queue")),
-                                )
-                                .child(
-                                    Button::new("t-clear")
-                                        .xsmall()
-                                        .ghost()
-                                        .label(self.t("清除已完成", "Clear Done"))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.transfer_snap = this.core.transfer.clear_finished();
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("transfer-scroll")
-                                .flex_1()
-                                .overflow_y_scroll()
-                                .px_4()
-                                .py_1()
-                                .children(self.transfer_snap.tasks.iter().rev().map(|task| {
-                                    let id_cancel = task.id.clone();
-                                    let id_retry = task.id.clone();
-                                    let pct = task
-                                        .total_bytes
-                                        .filter(|&t| t > 0)
-                                        .map(|t| {
-                                            ((task.done_bytes as f64 / t as f64) * 100.0)
-                                                .clamp(0.0, 100.0)
-                                                .round() as u32
-                                        })
-                                        .unwrap_or(if task.status == TransferStatus::Done {
-                                            100
-                                        } else {
-                                            0
-                                        });
-                                    let dir_lbl = match task.direction {
-                                        Direction::Push => self.t("上传", "Push"),
-                                        Direction::Pull => self.t("下载", "Pull"),
-                                    };
-                                    let name = task
-                                        .src
-                                        .rsplit(['/', '\\'])
-                                        .next()
-                                        .unwrap_or(&task.src)
-                                        .to_string();
-
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_3()
-                                        .py_1()
-                                        .text_xs()
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .truncate()
-                                                .child(format!("[{}] {}", dir_lbl, name)),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_color(theme::text_muted())
-                                                .child(format!("{}% · {:?}", pct, task.status)),
-                                        )
-                                        .when(
-                                            matches!(
-                                                task.status,
-                                                TransferStatus::Queued | TransferStatus::Running
-                                            ),
-                                            |row| {
-                                                row.child(
-                                                    Button::new(SharedString::from(format!(
-                                                        "tc-{}",
-                                                        task.id
-                                                    )))
-                                                    .xsmall()
-                                                    .ghost()
-                                                    .label(self.t("取消", "Cancel"))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.core.transfer.cancel(&id_cancel);
-                                                        cx.notify();
-                                                    })),
-                                                )
-                                            },
-                                        )
-                                        .when(
-                                            matches!(
-                                                task.status,
-                                                TransferStatus::Failed | TransferStatus::Canceled
-                                            ),
-                                            |row| {
-                                                row.child(
-                                                    Button::new(SharedString::from(format!(
-                                                        "tr-{}",
-                                                        task.id
-                                                    )))
-                                                    .xsmall()
-                                                    .ghost()
-                                                    .label(self.t("重试", "Retry"))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.core.transfer.retry(&id_retry);
-                                                        cx.notify();
-                                                    })),
-                                                )
-                                            },
-                                        )
-                                })),
-                        ),
-                )
-            })
             .child(
                 div()
                     .id("transfer-dock-bar")
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .px_4()
-                    .h(px(32.))
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
                     .cursor_pointer()
-                    .hover(|s| s.bg(theme::bg_hover()))
+                    .text_xs()
+                    .when(active_jobs > 0, |b| {
+                        b.bg(theme::bg_selected())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::accent_orange())
+                    })
+                    .when(active_jobs == 0 && self.transfer_open, |b| {
+                        b.bg(theme::bg_card())
+                            .border_1()
+                            .border_color(theme::border_color())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::text_primary())
+                    })
+                    .when(active_jobs == 0 && !self.transfer_open, |b| {
+                        b.font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::text_secondary())
+                            .hover(|s| {
+                                s.bg(theme::bg_hover())
+                                    .text_color(theme::text_primary())
+                            })
+                    })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.transfer_open = !this.transfer_open;
+                        this.transfer_pinned = this.transfer_open;
                         cx.notify();
                     }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .text_xs()
-                            .text_color(theme::text_secondary())
-                            .child(IconName::Download)
-                            .child(self.t("传输队列", "Transfers")),
-                    )
-                    .child(div().text_xs().text_color(theme::text_muted()).child(summary)),
+                    .child(Icon::new(IconName::ArrowDownToLine).size(px(14.)))
+                    .child(left_label)
+                    .when_some(active_pct, |b, p| {
+                        b.child(
+                            div()
+                                .h(px(4.))
+                                .w(px(48.))
+                                .overflow_hidden()
+                                .rounded_full()
+                                .bg(theme::orange_track())
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .rounded_full()
+                                        .w(relative(p as f32 / 100.0))
+                                        .bg(theme::accent_orange()),
+                                ),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child(right_summary),
             )
     }
 }
@@ -2526,6 +3814,9 @@ impl MainView {
 impl Render for MainView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active_dev = self.current_device().cloned();
+        let win_ctrl_hover_bg = cx.theme().secondary_hover;
+        let win_ctrl_active_bg = cx.theme().secondary_active;
+        let win_ctrl_fg = cx.theme().secondary_foreground;
 
         div()
             .flex()
@@ -2533,32 +3824,56 @@ impl Render for MainView {
             .size_full()
             .bg(theme::bg_shell())
             .text_color(theme::text_primary())
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if this.resizing_sidebar {
+                    let x: f32 = ev.position.x.into();
+                    let next = x.clamp(
+                        hash_core::settings::MIN_SIDEBAR_WIDTH,
+                        hash_core::settings::MAX_SIDEBAR_WIDTH,
+                    );
+                    if (next - this.sidebar_width).abs() > 0.5 {
+                        this.sidebar_width = next;
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    let was_resizing = this.resizing_sidebar;
+                    let changed = was_resizing || this.drag_select_anchor.is_some();
+                    this.resizing_sidebar = false;
+                    this.drag_select_anchor = None;
+                    this.drag_select_moved = false;
+                    if was_resizing {
+                        let w = this.sidebar_width;
+                        if let Ok(mut store) = this.core.settings.lock() {
+                            this.sidebar_width = store.set_sidebar_width(w);
+                        }
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                }),
+            )
             // 顶栏
             .child(
                 TitleBar::new().child(
                     div()
                         .flex()
                         .flex_1()
+                        .h_full()
                         .items_center()
                         .justify_between()
-                        .pr_2()
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .gap_2()
                                 .child(
-                                    div()
-                                        .size(px(20.))
-                                        .rounded_md()
-                                        .bg(theme::accent_dark())
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_xs()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(theme::bg_card())
-                                        .child("H"),
+                                    img(Arc::clone(&self.app_icon))
+                                        .size(px(22.))
+                                        .rounded(px(6.)),
                                 )
                                 .child(
                                     div()
@@ -2569,18 +3884,42 @@ impl Render for MainView {
                         )
                         .child(
                             div()
+                                .h_full()
+                                .flex()
+                                .items_center()
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                     cx.stop_propagation();
                                 })
                                 .child(
-                                    Button::new("open-settings-btn")
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::Settings)
-                                        .label(self.t("设置", "Settings"))
+                                    div()
+                                        .id("open-settings-btn")
+                                        .h_full()
+                                        .px_3()
+                                        .mr_2()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .text_color(cx.theme().foreground)
+                                        .hover(move |s| {
+                                            s.bg(win_ctrl_hover_bg).text_color(win_ctrl_fg)
+                                        })
+                                        .active(move |s| {
+                                            s.bg(win_ctrl_active_bg).text_color(win_ctrl_fg)
+                                        })
                                         .on_click(|_, _, cx| {
                                             open_settings_window(cx);
-                                        }),
+                                        })
+                                        .child(Icon::new(IconName::Settings).size(px(14.)))
+                                        .child(self.t("设置", "Settings")),
+                                )
+                                .child(
+                                    div()
+                                        .mr_1()
+                                        .h(px(16.))
+                                        .w(px(1.))
+                                        .bg(theme::border_color()),
                                 ),
                         ),
                 ),
@@ -2595,6 +3934,44 @@ impl Render for MainView {
                     .pr_2p5()
                     .pb_2p5()
                     .child(self.render_device_rail(cx))
+                    // 可拖拽分栏手柄（调整左侧设备栏与右侧文件区宽度，双击恢复默认）
+                    .child(
+                        div()
+                            .id("sidebar-resizer")
+                            .w(px(8.))
+                            .h_full()
+                            .flex_shrink_0()
+                            .cursor_col_resize()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                    if ev.click_count >= 2 {
+                                        this.sidebar_width = hash_core::settings::DEFAULT_SIDEBAR_WIDTH;
+                                        this.resizing_sidebar = false;
+                                        if let Ok(mut store) = this.core.settings.lock() {
+                                            store.set_sidebar_width(this.sidebar_width);
+                                        }
+                                    } else {
+                                        this.resizing_sidebar = true;
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .w(px(2.))
+                                    .h(px(48.))
+                                    .rounded_full()
+                                    .when(self.resizing_sidebar, |l| l.bg(theme::accent_orange()))
+                                    .when(!self.resizing_sidebar, |l| {
+                                        l.bg(gpui_kit::transparent_black())
+                                            .hover(|s| s.bg(theme::accent_orange()))
+                                    }),
+                            ),
+                    )
                     .child(
                         div()
                             .flex_1()

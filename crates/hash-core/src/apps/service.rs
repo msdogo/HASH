@@ -94,6 +94,7 @@ pub struct AppsService {
     adb_state: Arc<Mutex<AdbState>>,
     settings: Arc<Mutex<SettingsStore>>,
     transfer: Arc<TransferManager>,
+    icon_cache_dir: Option<std::path::PathBuf>,
 }
 
 impl AppsService {
@@ -104,13 +105,46 @@ impl AppsService {
         settings: Arc<Mutex<SettingsStore>>,
         transfer: Arc<TransferManager>,
     ) -> Self {
+        Self::with_icon_cache(bus, devices, adb_state, settings, transfer, None)
+    }
+
+    pub fn with_icon_cache(
+        bus: EventBus,
+        devices: Arc<Mutex<DeviceManager>>,
+        adb_state: Arc<Mutex<AdbState>>,
+        settings: Arc<Mutex<SettingsStore>>,
+        transfer: Arc<TransferManager>,
+        icon_cache_dir: Option<std::path::PathBuf>,
+    ) -> Self {
         Self {
             bus,
             devices,
             adb_state,
             settings,
             transfer,
+            icon_cache_dir,
         }
+    }
+
+    /// 提取并缓存指定应用的图标（PNG/WebP），无图标或离线时返回 `None`。
+    pub async fn app_icon(
+        &self,
+        serial: &str,
+        package_name: &str,
+        version_code: i64,
+    ) -> Option<crate::apps::AppIconData> {
+        if !is_safe_package_name(package_name) {
+            return None;
+        }
+        let (_, adb_path) = self.ready(serial).ok()?;
+        crate::apps::icon::extract_app_icon(
+            serial,
+            &adb_path,
+            package_name,
+            version_code,
+            self.icon_cache_dir.as_deref(),
+        )
+        .await
     }
 
     fn ready(&self, serial: &str) -> Result<(AdbClient, String), &'static str> {

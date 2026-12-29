@@ -119,6 +119,18 @@ fn gate_path(path: &str) -> Result<String, &'static str> {
     check_remote_path(path)
 }
 
+/// 校验作为“父目标目录”的远程路径（允许 `/sdcard`、`/storage/emulated/0` 根目录，但阻止 `/`、`/system`、`/data`、`Android/data` 等受保护目录）。
+fn gate_parent_dir(path: &str) -> Result<String, &'static str> {
+    if path.split('/').any(|s| s == "..") {
+        return Err(E_PATH_UNSAFE);
+    }
+    let normalized = check_remote_path(path)?;
+    if crate::transfer::manager::is_protected_transfer_directory(&normalized) {
+        return Err(E_PROTECTED_PATH);
+    }
+    Ok(normalized)
+}
+
 async fn run_shell(client: &AdbClient, adb_path: &str, command: &str) -> RunResult {
     match client
         .run(adb_path, &["shell", command], OPS_TIMEOUT_MS)
@@ -147,7 +159,8 @@ async fn stat_kind(client: &AdbClient, adb_path: &str, path: &str) -> Option<Rem
 async fn stat_device(client: &AdbClient, adb_path: &str, path: &str) -> Option<u64> {
     let safe = check_remote_path(path).ok()?;
     let quoted = shell_quote(&safe).ok()?;
-    let cmd = format!("stat -c %d -- {}", quoted);
+    // 必须带 -L 跟随符号链接（如 /sdcard -> /storage/self/primary），否则会误取到根文件系统 dev_id 导致误报 E_CROSS_DEVICE
+    let cmd = format!("stat -L -c %d -- {}", quoted);
     let res = run_shell(client, adb_path, &cmd).await;
     if res.code != Some(0) {
         return None;
@@ -162,7 +175,7 @@ pub async fn mkdir(
     name: &str,
 ) -> Result<(), &'static str> {
     check_name(name)?;
-    let dir_safe = gate_path(dir)?;
+    let dir_safe = gate_parent_dir(dir)?;
     let target = check_remote_path(&remote_join(&dir_safe, name))?;
     if is_protected_remote_path(&target) {
         return Err(E_PROTECTED_PATH);
@@ -301,7 +314,7 @@ pub async fn copy_or_move(
                 .collect(),
         };
     };
-    let dst_safe = match gate_path(dst_raw) {
+    let dst_safe = match gate_parent_dir(dst_raw) {
         Ok(p) => p,
         Err(code) => {
             return FsOpData {
@@ -517,4 +530,28 @@ pub async fn remove(
     }
 
     FsOpData { results }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gate_parent_dir_allows_user_storage_root_and_blocks_protected_dirs() {
+        assert_eq!(gate_parent_dir("/sdcard").as_deref(), Ok("/sdcard"));
+        assert_eq!(
+            gate_parent_dir("/storage/emulated/0").as_deref(),
+            Ok("/storage/emulated/0")
+        );
+        assert_eq!(gate_parent_dir("/sdcard/TJH").as_deref(), Ok("/sdcard/TJH"));
+
+        assert_eq!(gate_parent_dir("/"), Err(E_INVALID_PATH));
+        assert_eq!(gate_parent_dir("/system"), Err(E_PROTECTED_PATH));
+        assert_eq!(gate_parent_dir("/data/local/tmp"), Err(E_PROTECTED_PATH));
+        assert_eq!(
+            gate_parent_dir("/sdcard/Android/data"),
+            Err(E_PROTECTED_PATH)
+        );
+        assert_eq!(gate_parent_dir("/sdcard/../system"), Err(E_PATH_UNSAFE));
+    }
 }

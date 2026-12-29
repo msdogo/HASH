@@ -4,9 +4,12 @@
 
 mod app_state;
 mod theme;
+#[cfg(target_os = "windows")]
+mod tray_win;
 mod views;
 
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use gpui_kit::base::Root;
@@ -14,6 +17,9 @@ use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 use hash_core::CoreContext;
+
+#[cfg(target_os = "windows")]
+use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
 
 use crate::app_state::HashGlobal;
 use crate::views::main_window::MainView;
@@ -40,17 +46,40 @@ fn main() {
             });
 
             let bounds = Bounds::centered(None, size(px(1360.), px(860.)), cx);
-            let options = WindowOptions {
+            let mut options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(1020.), px(640.))),
                 window_decorations: Some(WindowDecorations::Client),
                 ..TitleBar::window_options()
             };
+            if let Some(ref mut tb) = options.titlebar {
+                tb.title = Some("HASH".into());
+            }
 
             let core_main = Arc::clone(&core_for_app);
             cx.open_window(options, move |window, cx| {
+                window.set_window_title("HASH");
+
+                #[cfg(target_os = "windows")]
+                if let Ok(handle) = window.window_handle() {
+                    if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                        let main_hwnd = win32.hwnd.get() as isize;
+                        tray_win::start_tray(main_hwnd, Arc::new(AtomicBool::new(false)));
+                    }
+                }
+
                 let core_quit = Arc::clone(&core_main);
                 window.on_window_should_close(cx, move |_win, cx| {
+                    #[cfg(target_os = "windows")]
+                    if !tray_win::is_quitting() {
+                        // 与 1.0.0 一致：关闭主窗口隐藏到系统托盘，仅托盘「退出」真正退出
+                        tray_win::hide_main_window_to_tray();
+                        return false;
+                    }
+
+                    #[cfg(target_os = "windows")]
+                    tray_win::shutdown_tray();
+
                     let c = Arc::clone(&core_quit);
                     core_quit.rt.block_on(async move {
                         c.mirror.dispose_all().await;
@@ -64,6 +93,9 @@ fn main() {
             })
             .detach();
         });
+
+    #[cfg(target_os = "windows")]
+    tray_win::shutdown_tray();
 
     // 确保退出前清理所有 scrcpy 进程
     rt.block_on(async move {

@@ -24,6 +24,9 @@ pub const ALLOWED_MIRROR_MAX_SIZES: &[u32] = &[1080, 1440, 1920, 0];
 pub const ALLOWED_MIRROR_MAX_FPS: &[u32] = &[30, 60, 90, 120, 0];
 pub const DEFAULT_LANGUAGE: &str = "zh";
 pub const ALLOWED_LANGUAGES: &[&str] = &["zh", "en"];
+pub const DEFAULT_SIDEBAR_WIDTH: f32 = 228.0;
+pub const MIN_SIDEBAR_WIDTH: f32 = 180.0;
+pub const MAX_SIDEBAR_WIDTH: f32 = 360.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -323,6 +326,25 @@ impl SettingsStore {
         Ok(trimmed.to_string())
     }
 
+    pub fn get_sidebar_width(&self) -> f32 {
+        match self.raw.get("sidebarWidth").and_then(Value::as_f64) {
+            Some(v) if v.is_finite() => (v as f32).clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH),
+            _ => DEFAULT_SIDEBAR_WIDTH,
+        }
+    }
+
+    pub fn set_sidebar_width(&mut self, width: f32) -> f32 {
+        let clamped = if width.is_finite() {
+            width.clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH).round()
+        } else {
+            DEFAULT_SIDEBAR_WIDTH
+        };
+        self.raw
+            .insert("sidebarWidth".into(), Value::Number((clamped as u32).into()));
+        let _ = self.persist();
+        clamped
+    }
+
     #[allow(dead_code)]
     pub fn get_mirror_size(
         &self,
@@ -560,5 +582,29 @@ mod tests {
             Some("/sdcard/DCIM".into())
         );
         assert_eq!(reloaded.get_device_cwd("UNKNOWN"), None);
+    }
+
+    #[test]
+    fn persists_sidebar_width_and_clamps_bounds() {
+        let dir = tempdir().unwrap();
+        let default_dl = dir.path().join("default_dl");
+        fs::create_dir_all(&default_dl).unwrap();
+
+        let cfg = SettingsStoreConfig::new(
+            dir.path().to_path_buf(),
+            default_dl.to_string_lossy().to_string(),
+        );
+        let mut store = SettingsStore::open(cfg.clone());
+        assert_eq!(store.get_sidebar_width(), DEFAULT_SIDEBAR_WIDTH);
+
+        assert_eq!(store.set_sidebar_width(295.4), 295.0);
+        let reloaded = SettingsStore::open(cfg.clone());
+        assert_eq!(reloaded.get_sidebar_width(), 295.0);
+
+        let mut store2 = reloaded;
+        assert_eq!(store2.set_sidebar_width(50.0), MIN_SIDEBAR_WIDTH);
+        assert_eq!(store2.set_sidebar_width(999.0), MAX_SIDEBAR_WIDTH);
+        let reloaded2 = SettingsStore::open(cfg);
+        assert_eq!(reloaded2.get_sidebar_width(), MAX_SIDEBAR_WIDTH);
     }
 }

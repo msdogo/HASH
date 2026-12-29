@@ -38,6 +38,7 @@ use crate::transfer::atomic::{cleanup_part_file, make_part_path, promote_part_fi
 
 pub const EVENT_TRANSFER_CHANGED: &str = "transfer:changed";
 const MAX_CONCURRENT_GLOBAL: usize = 3;
+const MAX_PERSISTED_HISTORY: usize = 100;
 const PROGRESS_POLL_MS: u64 = 500;
 const PROGRESS_MIN_INTERVAL_MS: u128 = 100;
 const PROGRESS_MIN_PERCENT_STEP: f64 = 1.0;
@@ -48,6 +49,8 @@ const TRANSFER_TIMEOUT_SECS: u64 = 6 * 3600;
 pub enum Direction {
     Push,
     Pull,
+    Copy,
+    Move,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +87,8 @@ pub struct TransferTask {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub overwrote: Option<bool>,
     pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<u64>,
 }
@@ -117,20 +122,77 @@ pub struct TransferManager {
     adb_state: Arc<Mutex<AdbState>>,
     bus: EventBus,
     next_id: AtomicU64,
+    history_path: Option<std::path::PathBuf>,
+    rt: Option<tokio::runtime::Handle>,
 }
 
 impl TransferManager {
     pub fn new(bus: EventBus, adb_state: Arc<Mutex<AdbState>>) -> Arc<Self> {
+        Self::with_history(bus, adb_state, None, None)
+    }
+
+    /// 创建传输队列管理器，并在提供 `history_path` 时自动加载最新 100 条持久化历史记录；
+    /// 传入 `rt` 后，从任意 UI 线程调用 `retry()` / `cancel()` 均可安全调度 Tokio 任务而不会 panic。
+    pub fn with_history(
+        bus: EventBus,
+        adb_state: Arc<Mutex<AdbState>>,
+        history_path: Option<std::path::PathBuf>,
+        rt: Option<tokio::runtime::Handle>,
+    ) -> Arc<Self> {
+        let mut initial_tasks = history_path
+            .as_deref()
+            .map(load_persisted_history)
+            .unwrap_or_default();
+        // 上次退出时尚未结束的任务统一标为已取消
+        for task in &mut initial_tasks {
+            if !task.status.is_terminal() {
+                task.status = TransferStatus::Canceled;
+                if task.finished_at.is_none() {
+                    task.finished_at = Some(now_ms());
+                }
+            }
+        }
+        let max_id = initial_tasks
+            .iter()
+            .filter_map(|t| t.id.strip_prefix("t-").and_then(|n| n.parse::<u64>().ok()))
+            .max()
+            .unwrap_or(0);
+
         Arc::new(Self {
             inner: Arc::new(Mutex::new(Inner {
-                tasks: Vec::new(),
+                tasks: initial_tasks,
                 cancel_tx: HashMap::new(),
                 settled_callbacks: HashMap::new(),
             })),
             adb_state,
             bus,
-            next_id: AtomicU64::new(1),
+            next_id: AtomicU64::new(max_id.saturating_add(1)),
+            history_path,
+            rt,
         })
+    }
+
+    fn persist_history(&self) {
+        let Some(ref path) = self.history_path else {
+            return;
+        };
+        let to_save: Vec<TransferTask> = {
+            let Ok(guard) = self.inner.lock() else {
+                return;
+            };
+            let len = guard.tasks.len();
+            let start = len.saturating_sub(MAX_PERSISTED_HISTORY);
+            guard.tasks[start..].to_vec()
+        };
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_vec(&to_save) {
+            let tmp = path.with_extension("json.tmp");
+            if fs::write(&tmp, &json).is_ok() {
+                let _ = fs::rename(&tmp, path).or_else(|_| fs::write(path, &json));
+            }
+        }
     }
 
     pub fn snapshot(&self) -> TransferSnapshot {
@@ -256,6 +318,24 @@ impl TransferManager {
                 };
                 (remote_src, local_dst, total)
             }
+            Direction::Copy | Direction::Move => {
+                let remote_src = check_remote_path(&intent.src)?;
+                if is_protected_transfer_path(&remote_src) {
+                    return Err(E_PROTECTED_PATH);
+                }
+                let file_name = remote_base_name(&remote_src);
+                check_name(&file_name)?;
+                let remote_dir = check_remote_path(&intent.dst_dir)?;
+                if is_protected_transfer_directory(&remote_dir) {
+                    return Err(E_PROTECTED_PATH);
+                }
+                let remote_dst = check_remote_path(&remote_join(&remote_dir, &file_name))?;
+                let total = match self.adb_path() {
+                    Some(adb) => remote_size(&AdbClient::for_serial(&intent.serial), &adb, &remote_src).await,
+                    None => None,
+                };
+                (remote_src, remote_dst, total)
+            }
         };
 
         let id = format!("t-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
@@ -272,6 +352,7 @@ impl TransferManager {
             attempt: 0,
             overwrote: None,
             created_at: now_ms(),
+            started_at: None,
             finished_at: None,
         };
 
@@ -341,6 +422,7 @@ impl TransferManager {
             attempt: 0,
             overwrote: None,
             created_at: now_ms(),
+            started_at: None,
             finished_at: None,
         };
 
@@ -381,6 +463,7 @@ impl TransferManager {
         }
         if settled_now {
             self.fire_settled(id);
+            self.persist_history();
             self.emit_snapshot();
             self.pump();
         }
@@ -398,6 +481,7 @@ impl TransferManager {
             task.done_bytes = 0;
             task.error = None;
             task.overwrote = None;
+            task.started_at = None;
             task.finished_at = None;
             task.attempt = task.attempt.saturating_add(1);
             task.clone()
@@ -409,11 +493,11 @@ impl TransferManager {
 
     pub fn clear_finished(&self) -> TransferSnapshot {
         if let Ok(mut guard) = self.inner.lock() {
-            guard
-                .tasks
-                .retain(|t| t.status != TransferStatus::Done);
+            // 清除所有已结束记录（已完成 / 失败 / 已取消），仅保留排队中与传输中任务
+            guard.tasks.retain(|t| !t.status.is_terminal());
         }
         let snap = self.snapshot();
+        self.persist_history();
         self.emit_snapshot();
         snap
     }
@@ -454,6 +538,7 @@ impl TransferManager {
                     continue;
                 }
                 task.status = TransferStatus::Running;
+                task.started_at = Some(now_ms());
                 task.error = None;
                 running_count += 1;
                 busy_serials.push(task.serial.clone());
@@ -473,9 +558,17 @@ impl TransferManager {
         }
         self.emit_snapshot();
 
+        let handle = self
+            .rt
+            .clone()
+            .or_else(|| tokio::runtime::Handle::try_current().ok());
+        let Some(handle) = handle else {
+            return;
+        };
+
         for (task, cancel_rx) in to_start {
             let mgr = Arc::clone(self);
-            tokio::spawn(async move {
+            handle.spawn(async move {
                 mgr.execute_task(task, cancel_rx).await;
             });
         }
@@ -511,8 +604,62 @@ impl TransferManager {
             }
         }
         self.fire_settled(&task.id);
+        self.persist_history();
         self.emit_snapshot();
         self.pump();
+    }
+
+    async fn run_remote_fs_op(
+        &self,
+        task: &TransferTask,
+        adb_path: &str,
+        cancel_rx: &mut watch::Receiver<bool>,
+    ) -> Result<(u64, bool), &'static str> {
+        if *cancel_rx.borrow() {
+            return Err(E_ABORTED);
+        }
+        let dst_dir = task
+            .dst
+            .rsplit_once('/')
+            .map(|(dir, _)| if dir.is_empty() { "/" } else { dir })
+            .unwrap_or("/");
+        let is_cut = task.direction == Direction::Move;
+        let sources = vec![task.src.clone()];
+
+        let outcome = tokio::select! {
+            _ = async {
+                while !*cancel_rx.borrow() {
+                    if cancel_rx.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            } => return Err(E_ABORTED),
+            res = crate::fs::operations::copy_or_move(&task.serial, adb_path, &sources, Some(dst_dir), is_cut) => res,
+        };
+
+        if let Some(first) = outcome.results.first() {
+            if first.ok {
+                Ok((task.total_bytes.unwrap_or(0), false))
+            } else {
+                let static_code = match first.code.as_deref() {
+                    Some(c) if c == E_NO_PERMISSION => E_NO_PERMISSION,
+                    Some(c) if c == E_NOT_FOUND => E_NOT_FOUND,
+                    Some(c) if c == E_INVALID_PATH => E_INVALID_PATH,
+                    Some(c) if c == E_PROTECTED_PATH => E_PROTECTED_PATH,
+                    Some(c) if c == E_TIMEOUT => E_TIMEOUT,
+                    Some(c) if c == crate::error::E_CROSS_DEVICE => crate::error::E_CROSS_DEVICE,
+                    Some(c) if c == crate::error::E_ALREADY_EXISTS => crate::error::E_ALREADY_EXISTS,
+                    Some(c) if c == crate::error::E_INTO_SELF => crate::error::E_INTO_SELF,
+                    Some(c) if c == crate::error::E_NO_SPACE => crate::error::E_NO_SPACE,
+                    Some(c) if c == crate::error::E_READ_ONLY => crate::error::E_READ_ONLY,
+                    Some(c) if c == crate::error::E_OP_FAILED => crate::error::E_OP_FAILED,
+                    _ => E_SYNC_FAILED,
+                };
+                Err(static_code)
+            }
+        } else {
+            Err(E_SYNC_FAILED)
+        }
     }
 
     async fn run_transfer(
@@ -527,11 +674,16 @@ impl TransferManager {
             return Err(E_INVALID_PATH);
         }
 
+        if matches!(task.direction, Direction::Copy | Direction::Move) {
+            return self.run_remote_fs_op(task, &adb_path, cancel_rx).await;
+        }
+
         let client = AdbClient::for_serial(&task.serial);
         let part_path = make_part_path(&task.dst);
         let preexisting = match task.direction {
             Direction::Push => remote_exists(&client, &adb_path, &task.dst).await,
             Direction::Pull => Path::new(&task.dst).exists(),
+            Direction::Copy | Direction::Move => unreachable!(),
         };
 
         let mut cmd = Command::new(&adb_path);
@@ -540,6 +692,7 @@ impl TransferManager {
             .arg(match task.direction {
                 Direction::Push => "push",
                 Direction::Pull => "pull",
+                Direction::Copy | Direction::Move => unreachable!(),
             })
             .arg(&task.src)
             .arg(&part_path)
@@ -583,6 +736,7 @@ impl TransferManager {
                     let size = match direction {
                         Direction::Push => remote_size(&client, &adb_clone, &part_clone).await,
                         Direction::Pull => local_size(&part_clone),
+                        Direction::Copy | Direction::Move => None,
                     };
                     let Some(bytes) = size else { continue };
                     if bytes < last_done {
@@ -673,6 +827,7 @@ impl TransferManager {
                 }
                 _ => false,
             },
+            Direction::Copy | Direction::Move => true,
         };
         if !promoted {
             discard_part(&client, &adb_path, task.direction, &part_path).await;
@@ -684,6 +839,22 @@ impl TransferManager {
             .unwrap_or(0);
         Ok((final_bytes, preexisting))
     }
+}
+
+/// 从持久化文件加载最新 100 条传输记录（损坏或不存在时静默降级为空列表）。
+fn load_persisted_history(path: &Path) -> Vec<TransferTask> {
+    let Ok(bytes) = fs::read(path) else {
+        return Vec::new();
+    };
+    let Ok(mut tasks) = serde_json::from_slice::<Vec<TransferTask>>(&bytes) else {
+        return Vec::new();
+    };
+    tasks.sort_by_key(|t| t.created_at);
+    if tasks.len() > MAX_PERSISTED_HISTORY {
+        let drop_n = tasks.len() - MAX_PERSISTED_HISTORY;
+        tasks.drain(..drop_n);
+    }
+    tasks
 }
 
 /// 判断远程目录是否可作为 push 目标目录（与 `src/shared/path-guard.ts` 的 `isProtectedTransferDirectory` 对齐）。
@@ -775,6 +946,7 @@ async fn discard_part(client: &AdbClient, adb_path: &str, direction: Direction, 
                 let _ = client.run(adb_path, &["shell", &cmd], 30_000).await;
             }
         }
+        Direction::Copy | Direction::Move => {}
     }
 }
 
@@ -840,5 +1012,280 @@ mod tests {
         assert!(is_protected_transfer_directory("/data/local/tmp"));
         assert!(is_protected_transfer_directory("/sdcard/Android/data"));
         assert!(is_protected_transfer_directory("/mnt/sdcard/Android/obb"));
+    }
+
+    #[test]
+    fn history_persistence_caps_at_100_marks_unfinished_canceled_and_advances_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let hist_path = dir.path().join("transfer-history.json");
+
+        // 写入 120 条记录，最后一条处于 Running 状态
+        let mut seed = Vec::new();
+        for i in 1..=120u64 {
+            seed.push(TransferTask {
+                id: format!("t-{}", i),
+                serial: "833da5f5".to_string(),
+                direction: if i % 2 == 0 {
+                    Direction::Copy
+                } else {
+                    Direction::Move
+                },
+                src: format!("/sdcard/f{}.txt", i),
+                dst: format!("/sdcard/dst/f{}.txt", i),
+                total_bytes: Some(128),
+                done_bytes: if i == 120 { 64 } else { 128 },
+                status: if i == 120 {
+                    TransferStatus::Running
+                } else {
+                    TransferStatus::Done
+                },
+                error: None,
+                attempt: 0,
+                overwrote: Some(false),
+                created_at: 1_700_000_000_000 + i * 1000,
+                started_at: Some(1_700_000_000_100 + i * 1000),
+                finished_at: if i == 120 {
+                    None
+                } else {
+                    Some(1_700_000_000_500 + i * 1000)
+                },
+            });
+        }
+        fs::write(&hist_path, serde_json::to_vec(&seed).unwrap()).unwrap();
+
+        let bus = EventBus::new();
+        let adb = Arc::new(Mutex::new(AdbState::Checking));
+        let mgr = TransferManager::with_history(bus, adb, Some(hist_path.clone()), None);
+        let snap = mgr.snapshot();
+
+        assert_eq!(snap.tasks.len(), 100);
+        assert_eq!(snap.tasks.first().unwrap().id, "t-21");
+        assert_eq!(snap.tasks.last().unwrap().id, "t-120");
+        assert_eq!(snap.tasks.last().unwrap().status, TransferStatus::Canceled);
+        assert!(snap.tasks.last().unwrap().finished_at.is_some());
+        assert_eq!(snap.running, 0);
+        assert_eq!(snap.queued, 0);
+        assert!(mgr.next_id.load(Ordering::Relaxed) > 120);
+
+        // 清除所有已结束记录（含 Done 与 Canceled）后，列表与持久化文件均清空
+        let after_clear = mgr.clear_finished();
+        assert!(after_clear.tasks.is_empty());
+        let reloaded = load_persisted_history(&hist_path);
+        assert!(reloaded.is_empty());
+    }
+
+    #[test]
+    fn retry_from_non_tokio_ui_thread_does_not_panic() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let hist_path = dir.path().join("retry-history.json");
+        let seed = vec![TransferTask {
+            id: "t-1".to_string(),
+            serial: "833da5f5".to_string(),
+            direction: Direction::Move,
+            src: "/sdcard/a.txt".to_string(),
+            dst: "/sdcard/b.txt".to_string(),
+            total_bytes: Some(10),
+            done_bytes: 0,
+            status: TransferStatus::Failed,
+            error: Some(E_SYNC_FAILED.to_string()),
+            attempt: 0,
+            overwrote: None,
+            created_at: 1_700_000_000_000,
+            started_at: Some(1_700_000_000_100),
+            finished_at: Some(1_700_000_000_200),
+        }];
+        fs::write(&hist_path, serde_json::to_vec(&seed).unwrap()).unwrap();
+
+        let bus = EventBus::new();
+        let adb = Arc::new(Mutex::new(AdbState::Checking));
+        let mgr = TransferManager::with_history(
+            bus,
+            adb,
+            Some(hist_path),
+            Some(rt.handle().clone()),
+        );
+
+        // 模拟 GPUI 主 UI 线程（无 Tokio 上下文）直接调用 retry，不能 panic
+        let mgr_ui = Arc::clone(&mgr);
+        std::thread::spawn(move || {
+            let retried = mgr_ui.retry("t-1");
+            assert!(retried.is_some());
+        })
+        .join()
+        .expect("retry from non-tokio thread should not panic");
+
+        std::thread::sleep(Duration::from_millis(100));
+        let task = mgr.get("t-1").unwrap();
+        assert_eq!(task.attempt, 1);
+    }
+
+    #[test]
+    fn history_persistence_handles_corrupted_json_gracefully() {
+        let dir = tempfile::tempdir().unwrap();
+        let hist_path = dir.path().join("corrupted.json");
+        fs::write(&hist_path, b"{not valid json").unwrap();
+        let loaded = load_persisted_history(&hist_path);
+        assert!(loaded.is_empty());
+    }
+
+    /// 真机端到端集成测试：在已连接的 Android 设备上验证 Push / Copy到/sdcard根 / Move(剪切)到/sdcard根 / Pull / 清理。
+    /// 运行方式：`cargo test -p hash-core live_device_e2e -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn live_device_e2e_transfer_copy_move_to_sdcard_root() {
+        let adb_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("resources")
+            .join("platform-tools")
+            .join(if cfg!(windows) { "adb.exe" } else { "adb" });
+        assert!(adb_path.exists(), "adb not found at {:?}", adb_path);
+        let adb_str = adb_path.to_string_lossy().to_string();
+
+        // 取第一台在线设备
+        let out = tokio::process::Command::new(&adb_str)
+            .arg("devices")
+            .output()
+            .await
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let serial = stdout
+            .lines()
+            .skip(1)
+            .filter_map(|l| {
+                let mut parts = l.split_whitespace();
+                let s = parts.next()?;
+                let st = parts.next()?;
+                if st == "device" {
+                    Some(s.to_string())
+                } else {
+                    None
+                }
+            })
+            .next()
+            .expect("no online adb device connected");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let local_src = tmp.path().join("hash_e2e_sample.txt");
+        let payload = b"HASH v2.0.0 automated E2E test payload\n";
+        fs::write(&local_src, payload).unwrap();
+
+        let hist_path = tmp.path().join("transfer-history.json");
+        let bus = EventBus::new();
+        let adb_state = Arc::new(Mutex::new(AdbState::Ok {
+            path: adb_str.clone(),
+            version: "test".to_string(),
+            source: "bundled".to_string(),
+        }));
+        let mgr = TransferManager::with_history(bus, adb_state, Some(hist_path.clone()), None);
+
+        let wait_task = |mgr: Arc<TransferManager>, id: String| async move {
+            for _ in 0..120 {
+                if let Some(t) = mgr.get(&id) {
+                    if t.status.is_terminal() {
+                        return t;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            panic!("transfer task {} timed out", id);
+        };
+
+        let test_dir = "/sdcard/.hash_autotest_dir";
+        let _ = crate::fs::operations::remove(&serial, &adb_str, &[test_dir.to_string()], &[test_dir.to_string()]).await;
+        let _ = crate::fs::operations::remove(
+            &serial,
+            &adb_str,
+            &[
+                "/sdcard/hash_e2e_sample.txt".to_string(),
+                "/sdcard/hash_e2e_sample (1).txt".to_string(),
+            ],
+            &[],
+        )
+        .await;
+
+        // 1) 在 /sdcard 根目录新建文件夹
+        crate::fs::operations::mkdir(&serial, &adb_str, "/sdcard", ".hash_autotest_dir")
+            .await
+            .expect("mkdir in /sdcard root should succeed");
+
+        // 2) 上传文件到 /sdcard/.hash_autotest_dir
+        let t_push = mgr
+            .enqueue(EnqueueIntent {
+                serial: serial.clone(),
+                direction: Direction::Push,
+                src: local_src.to_string_lossy().to_string(),
+                dst_dir: test_dir.to_string(),
+            })
+            .await
+            .expect("enqueue push");
+        let done_push = wait_task(Arc::clone(&mgr), t_push.id).await;
+        assert_eq!(done_push.status, TransferStatus::Done, "push failed: {:?}", done_push.error);
+        assert!(done_push.started_at.is_some());
+        assert!(done_push.finished_at.is_some());
+
+        // 3) 通过传输队列【复制】到 /sdcard 根目录
+        let t_copy = mgr
+            .enqueue(EnqueueIntent {
+                serial: serial.clone(),
+                direction: Direction::Copy,
+                src: format!("{}/hash_e2e_sample.txt", test_dir),
+                dst_dir: "/sdcard".to_string(),
+            })
+            .await
+            .expect("enqueue copy to /sdcard");
+        let done_copy = wait_task(Arc::clone(&mgr), t_copy.id).await;
+        assert_eq!(done_copy.status, TransferStatus::Done, "copy to /sdcard failed: {:?}", done_copy.error);
+
+        // 4) 通过传输队列【剪切(移动)】到 /sdcard 根目录（验证 stat -L 修复无 E_CROSS_DEVICE）
+        let t_move = mgr
+            .enqueue(EnqueueIntent {
+                serial: serial.clone(),
+                direction: Direction::Move,
+                src: format!("{}/hash_e2e_sample.txt", test_dir),
+                dst_dir: "/sdcard".to_string(),
+            })
+            .await
+            .expect("enqueue move to /sdcard");
+        let done_move = wait_task(Arc::clone(&mgr), t_move.id).await;
+        assert_eq!(done_move.status, TransferStatus::Done, "move to /sdcard failed: {:?}", done_move.error);
+
+        // 5) 通过传输队列【下载】回本地并校验内容一致
+        let dl_dir = tmp.path().join("dl");
+        fs::create_dir_all(&dl_dir).unwrap();
+        let t_pull = mgr
+            .enqueue(EnqueueIntent {
+                serial: serial.clone(),
+                direction: Direction::Pull,
+                src: "/sdcard/hash_e2e_sample.txt".to_string(),
+                dst_dir: dl_dir.to_string_lossy().to_string(),
+            })
+            .await
+            .expect("enqueue pull");
+        let done_pull = wait_task(Arc::clone(&mgr), t_pull.id).await;
+        assert_eq!(done_pull.status, TransferStatus::Done, "pull failed: {:?}", done_pull.error);
+        assert_eq!(fs::read(dl_dir.join("hash_e2e_sample.txt")).unwrap(), payload);
+
+        // 6) 校验持久化文件已写入全部 4 条任务
+        let persisted = load_persisted_history(&hist_path);
+        assert_eq!(persisted.len(), 4);
+
+        // 7) 清理设备端临时测试文件与目录
+        let clean = crate::fs::operations::remove(
+            &serial,
+            &adb_str,
+            &[
+                test_dir.to_string(),
+                "/sdcard/hash_e2e_sample.txt".to_string(),
+                "/sdcard/hash_e2e_sample (1).txt".to_string(),
+            ],
+            &[test_dir.to_string()],
+        )
+        .await;
+        assert!(clean.results.iter().all(|r| r.ok), "cleanup failed: {:?}", clean.results);
     }
 }
