@@ -33,12 +33,17 @@ pub fn promote_part_file(part_path: &str, target_path: &str) -> std::io::Result<
     }
 }
 
-/// 仅删除临时 `.adbfm-part` 文件，绝不触碰目标文件。
+/// 仅删除临时 `.adbfm-part` 文件或目录，绝不触碰目标文件。
 pub fn cleanup_part_file(part_path: &str) {
     if !part_path.ends_with(PART_SUFFIX) {
         return;
     }
-    let _ = fs::remove_file(part_path);
+    let path = Path::new(part_path);
+    if path.is_dir() {
+        let _ = fs::remove_dir_all(path);
+    } else {
+        let _ = fs::remove_file(path);
+    }
 }
 
 #[cfg(test)]

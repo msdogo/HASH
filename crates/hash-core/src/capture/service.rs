@@ -4,7 +4,7 @@
 //! - 截图写设备临时文件 `/sdcard/.adbfm/<serial>/adbfm-shot-<ts>-<serial>.png`，经传输队列拉回后删除临时文件；
 //! - 录屏加 `--time-limit 180` 硬上限；停止时在设备侧发 SIGINT（让 mp4 正常写 moov 盒）→ 等进程退出 → 入队 pull → 清理。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::process::Stdio;
@@ -66,6 +66,9 @@ pub struct CaptureService {
     settings: Arc<Mutex<SettingsStore>>,
     transfer: Arc<TransferManager>,
     recordings: tokio::sync::Mutex<HashMap<String, ActiveRecording>>,
+    recording_starting: tokio::sync::Mutex<HashSet<String>>,
+    swept_shot_serials: Mutex<HashSet<String>>,
+    swept_rec_serials: Mutex<HashSet<String>>,
 }
 
 impl CaptureService {
@@ -81,6 +84,34 @@ impl CaptureService {
             settings,
             transfer,
             recordings: tokio::sync::Mutex::new(HashMap::new()),
+            recording_starting: tokio::sync::Mutex::new(HashSet::new()),
+            swept_shot_serials: Mutex::new(HashSet::new()),
+            swept_rec_serials: Mutex::new(HashSet::new()),
+        }
+    }
+
+    /// 设备离线或被清理时释放该设备的失效录屏会话（避免重连后按钮卡在「停止录屏」）。
+    pub async fn on_devices_changed(&self, changed: &[crate::devices::DeviceSession], removed: &[String]) {
+        let mut gone: Vec<String> = removed.to_vec();
+        for dev in changed {
+            if dev.status != DeviceStatus::Device {
+                gone.push(dev.serial.clone());
+            }
+        }
+        if gone.is_empty() {
+            return;
+        }
+        let mut active_list = Vec::new();
+        {
+            let mut guard = self.recordings.lock().await;
+            for serial in &gone {
+                if let Some(rec) = guard.remove(serial) {
+                    active_list.push(rec);
+                }
+            }
+        }
+        for mut rec in active_list {
+            let _ = rec.child.kill().await;
         }
     }
 
@@ -129,7 +160,15 @@ impl CaptureService {
         let client = AdbClient::for_serial(serial);
 
         let remote_dir = prepare_temp_dir(&client, &adb, serial).await;
-        sweep_stale(&client, &adb, &remote_dir, "*.png").await;
+        // 仅在每个设备本会话首次截屏时清理历史残留，避免连续快速截屏互相删掉仍在传输队列中的截图
+        let should_sweep = self
+            .swept_shot_serials
+            .lock()
+            .map(|mut s| s.insert(serial.to_string()))
+            .unwrap_or(false);
+        if should_sweep {
+            sweep_stale(&client, &adb, &remote_dir, "*.png").await;
+        }
 
         let file_name = format!("adbfm-shot-{}-{}.png", now_ms(), sanitize_serial(serial));
         let remote_path = format!("{}/{}", remote_dir, file_name);
@@ -182,16 +221,38 @@ impl CaptureService {
     pub async fn start_record(&self, serial: &str, dst_dir: &str) -> Result<RecordStarted, &'static str> {
         let adb = self.check_device(serial)?;
         {
-            let guard = self.recordings.lock().await;
-            if guard.contains_key(serial) {
+            let rec_guard = self.recordings.lock().await;
+            if rec_guard.contains_key(serial) {
+                return Err(E_RECORD_ACTIVE);
+            }
+            let mut starting = self.recording_starting.lock().await;
+            if !starting.insert(serial.to_string()) {
                 return Err(E_RECORD_ACTIVE);
             }
         }
+        let outcome = self.start_record_inner(serial, dst_dir, adb).await;
+        self.recording_starting.lock().await.remove(serial);
+        outcome
+    }
+
+    async fn start_record_inner(
+        &self,
+        serial: &str,
+        dst_dir: &str,
+        adb: String,
+    ) -> Result<RecordStarted, &'static str> {
         let local_dir = self.resolve_dst_dir(dst_dir)?;
         let client = AdbClient::for_serial(serial);
 
         let remote_dir = prepare_temp_dir(&client, &adb, serial).await;
-        sweep_stale(&client, &adb, &remote_dir, "*.mp4").await;
+        let should_sweep = self
+            .swept_rec_serials
+            .lock()
+            .map(|mut s| s.insert(serial.to_string()))
+            .unwrap_or(false);
+        if should_sweep {
+            sweep_stale(&client, &adb, &remote_dir, "*.mp4").await;
+        }
 
         let file_name = format!("adbfm-rec-{}-{}.mp4", now_ms(), sanitize_serial(serial));
         let remote_path = format!("{}/{}", remote_dir, file_name);

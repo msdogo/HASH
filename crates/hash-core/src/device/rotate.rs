@@ -65,18 +65,29 @@ pub fn parse_screen_size(stdout: &str) -> Option<ScreenSize> {
     None
 }
 
-/// 探测设备当前屏幕尺寸；永不失败（异常时回退 `DEFAULT_SCREEN`）。
-pub async fn screen_of(serial: &str, adb_path: &str) -> ScreenSize {
+/// 尝试探测设备当前屏幕尺寸；ADB 超时或解析失败时返回 `None`，供看门狗跳过本轮判断。
+pub async fn try_screen_of(serial: &str, adb_path: &str) -> Option<ScreenSize> {
     if adb_path.is_empty() {
-        return DEFAULT_SCREEN;
+        return None;
     }
     let res = AdbClient::for_serial(serial)
-        .run(adb_path, &["shell", "dumpsys", "window", "displays"], PROBE_TIMEOUT_MS)
+        .run(
+            adb_path,
+            &["shell", "dumpsys", "window", "displays"],
+            PROBE_TIMEOUT_MS,
+        )
         .await;
     match res {
-        Ok(r) if r.code == Some(0) => parse_screen_size(&r.stdout).unwrap_or(DEFAULT_SCREEN),
-        _ => DEFAULT_SCREEN,
+        Ok(r) if r.code == Some(0) => parse_screen_size(&r.stdout),
+        _ => None,
     }
+}
+
+/// 探测设备当前屏幕尺寸；永不失败（异常时回退 `DEFAULT_SCREEN`）。
+pub async fn screen_of(serial: &str, adb_path: &str) -> ScreenSize {
+    try_screen_of(serial, adb_path)
+        .await
+        .unwrap_or(DEFAULT_SCREEN)
 }
 
 pub struct RotationService {

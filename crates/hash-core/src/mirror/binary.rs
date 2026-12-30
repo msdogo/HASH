@@ -52,7 +52,7 @@ async fn probe_scrcpy_version(exe_path: &Path) -> Option<String> {
     cmd.arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .kill_on_drop(true);
     configure_background_command(&mut cmd);
 

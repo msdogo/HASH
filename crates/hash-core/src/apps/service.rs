@@ -24,8 +24,8 @@ use crate::capture::service::sanitize_serial;
 use crate::devices::manager::now_ms;
 use crate::devices::{DeviceManager, DeviceStatus};
 use crate::error::{
-    E_ADB_NOT_FOUND, E_BAD_ARGS, E_DEVICE_OFFLINE, E_NOT_FOUND, E_NO_PERMISSION, E_NO_SERIAL,
-    E_OP_FAILED, E_PROTECTED_PATH, E_SYNC_FAILED, E_TIMEOUT,
+    E_ADB_NOT_FOUND, E_BAD_ARGS, E_DEVICE_OFFLINE, E_NOT_A_DIRECTORY, E_NOT_FOUND,
+    E_NO_PERMISSION, E_NO_SERIAL, E_OP_FAILED, E_SYNC_FAILED, E_TIMEOUT,
 };
 use crate::events::{CoreEvent, EventBus};
 use crate::fs::local::resolve_local_path;
@@ -190,7 +190,7 @@ impl AppsService {
         let resolved = resolve_local_path(&chosen)?;
         let meta = fs::metadata(&resolved).map_err(|_| E_NOT_FOUND)?;
         if !meta.is_dir() {
-            return Err(E_PROTECTED_PATH);
+            return Err(E_NOT_A_DIRECTORY);
         }
         Ok(resolved.to_string_lossy().to_string())
     }
@@ -358,9 +358,16 @@ impl AppsService {
         let _ = stop_tx.send(true);
         let _ = poll_handle.await;
 
-        let push_out = push_res?;
+        let push_out = match push_res {
+            Ok(out) => out,
+            Err(code) => {
+                // 推送超时或异常时也要清理 `/data/local/tmp` 残留大文件
+                let rm_cmd = format!("rm -f {}", remote_quoted);
+                let _ = client.run(&adb, &["shell", &rm_cmd], 30_000).await;
+                return Err(code);
+            }
+        };
         if push_out.code != Some(0) {
-            // 推到一半失败也可能在 /data/local/tmp 留下残片，顺手清一下
             let rm_cmd = format!("rm -f {}", remote_quoted);
             let _ = client.run(&adb, &["shell", &rm_cmd], 30_000).await;
             return Err(classify_app_failure(Some(&push_out.stderr), push_out.code));
@@ -451,7 +458,7 @@ pub fn is_safe_package_name(value: &str) -> bool {
         let Some(first) = chars.next() else {
             return false;
         };
-        if !first.is_ascii_alphabetic() {
+        if !(first.is_ascii_alphabetic() || first == '_') {
             return false;
         }
         if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {

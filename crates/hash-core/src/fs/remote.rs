@@ -213,7 +213,7 @@ async fn fill_link_targets(
         if lines.len() != batch.len() {
             continue;
         }
-        for (name, target) in batch.iter().zip(lines.into_iter()) {
+        for (name, target) in batch.iter().zip(lines) {
             if !target.is_empty() {
                 targets.insert(name.clone(), target.to_string());
             }

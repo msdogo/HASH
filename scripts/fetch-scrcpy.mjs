@@ -62,9 +62,9 @@ function printFailure(reason) {
   console.error('  1) 手动下载 ' + ZIP_URL)
   console.error('     解压后把 scrcpy-win64-v' + SCRCPY_VERSION + '/ 里的**全部文件**拷到')
   console.error('     ' + DEST)
-  console.error('  2) 已经下载过 zip：SCRCPY_ZIP=<zip 路径> npm run fetch-scrcpy')
+  console.error('  2) 已经下载过 zip：SCRCPY_ZIP=<zip 路径> node scripts/fetch-scrcpy.mjs')
   console.error('')
-  console.error('放好后重新运行：npm run fetch-scrcpy（会校验 scrcpy --version 后直接通过）')
+  console.error('放好后重新运行：node scripts/fetch-scrcpy.mjs（会校验 scrcpy --version 后直接通过）')
 }
 
 function fail(reason) {
@@ -135,9 +135,10 @@ async function main() {
       })
       if (extracted.status !== 0) fail('解压失败：' + (extracted.stderr ?? '').trim())
     } else {
+      const psSingleQuote = (s) => "'" + s.replace(/'/g, "''") + "'"
       const ps = spawnSync(
         'powershell',
-        ['-NoProfile', '-NonInteractive', '-Command', 'Expand-Archive -LiteralPath "' + zipPath + '" -DestinationPath "' + unzipDir + '" -Force'],
+        ['-NoProfile', '-NonInteractive', '-Command', 'Expand-Archive -LiteralPath ' + psSingleQuote(zipPath) + ' -DestinationPath ' + psSingleQuote(unzipDir) + ' -Force'],
         { encoding: 'utf8', timeout: 120000, windowsHide: true },
       )
       if (ps.status !== 0) fail('解压失败：' + (ps.stderr ?? '').trim())

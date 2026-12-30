@@ -1,6 +1,4 @@
 pub mod args;
-#[cfg(target_os = "macos")]
-pub mod aspect_mac;
 pub mod binary;
 #[cfg(target_os = "windows")]
 pub mod embed_win;

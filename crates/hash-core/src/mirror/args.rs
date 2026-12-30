@@ -324,7 +324,9 @@ pub fn build_scrcpy_args(cfg: &ScrcpyArgsConfig<'_>) -> Vec<String> {
         argv.push(format!("--window-title=HASH · {}", cfg.display_title));
     }
     argv.push("--no-audio".into());
-    argv.push(format!("--max-size={}", cfg.max_size));
+    if cfg.max_size > 0 {
+        argv.push(format!("--max-size={}", cfg.max_size));
+    }
     argv.push(format!(
         "--shortcut-mod={}",
         if cfg.clipboard_ctrl_shortcuts {

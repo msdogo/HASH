@@ -17,6 +17,7 @@ use tokio::process::Command;
 
 use crate::adb::binary::{probe_adb, AdbState};
 use crate::adb::client::{configure_background_command, AdbClient};
+use crate::capture::CaptureService;
 use crate::devices::{
     manager::now_ms, DeviceManager, DeviceSession, DeviceSnapshotItem, DeviceStatus, Transport,
 };
@@ -29,6 +30,10 @@ pub const MAX_FRAME_LEN: usize = 256 * 1024;
 pub const MAX_ENRICH_ATTEMPTS: u8 = 3;
 pub const DEFAULT_POLL_INTERVAL_MS: u64 = 3_000;
 pub const DEFAULT_GC_INTERVAL_MS: u64 = 5 * 60 * 1_000;
+/// `adb devices -l` 超时预算：本机 adb server 冷启动约需 5s，过短会拦截正在启动的 server。
+pub const DEFAULT_DEVICES_TIMEOUT_MS: u64 = 20_000;
+/// `adb track-devices` 首帧超时：健康 server 会立即推送初次设备快照，超时说明连接异常。
+pub const TRACK_DEVICES_STARTUP_TIMEOUT_MS: u64 = 15_000;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -255,7 +260,7 @@ async fn enrich_online_devices(
     let mut models_by_serial: HashMap<String, String> = HashMap::new();
     if need_any_model {
         if let Ok(res) = AdbClient::host()
-            .run(adb_path, &["devices", "-l"], 4_000)
+            .run(adb_path, &["devices", "-l"], DEFAULT_DEVICES_TIMEOUT_MS)
             .await
         {
             if res.code == Some(0) {
@@ -318,8 +323,9 @@ fn apply_and_emit(
     bus: &EventBus,
     devices: &Arc<Mutex<DeviceManager>>,
     adb_state: &Arc<Mutex<AdbState>>,
-    mirror: &Arc<MirrorService>,
-    attempts: &mut HashMap<String, u8>,
+    notify_tx: &tokio::sync::mpsc::UnboundedSender<(Vec<DeviceSession>, Vec<String>)>,
+    enrich_notify: &Arc<tokio::sync::Notify>,
+    attempts: &Arc<Mutex<HashMap<String, u8>>>,
     items: &[DeviceSnapshotItem],
 ) {
     let changed = {
@@ -331,20 +337,26 @@ fn apply_and_emit(
     if changed.is_empty() {
         return;
     }
-    for dev in &changed {
-        clear_device_tz_cache(&dev.serial);
-        if dev.status == DeviceStatus::Device {
-            // 设备重连/授权完成：允许重新补全型号
-            attempts.remove(&dev.serial);
+    let mut need_enrich = false;
+    {
+        let mut att = attempts.lock().ok();
+        for dev in &changed {
+            clear_device_tz_cache(&dev.serial);
+            if dev.status == DeviceStatus::Device {
+                // 设备重连/授权完成：允许重新补全型号
+                if let Some(ref mut map) = att {
+                    map.remove(&dev.serial);
+                }
+                if dev.model.is_none() || dev.android.is_none() {
+                    need_enrich = true;
+                }
+            }
         }
     }
-    let mirror_clone = Arc::clone(mirror);
-    let changed_for_mirror = changed.clone();
-    tokio::spawn(async move {
-        mirror_clone
-            .on_devices_changed(&changed_for_mirror, &[])
-            .await;
-    });
+    let _ = notify_tx.send((changed.clone(), Vec::new()));
+    if need_enrich {
+        enrich_notify.notify_one();
+    }
     let adb = adb_state
         .lock()
         .map(|s| s.clone())
@@ -359,6 +371,7 @@ pub fn start_device_tracker(
     devices: Arc<Mutex<DeviceManager>>,
     adb_state: Arc<Mutex<AdbState>>,
     mirror: Arc<MirrorService>,
+    capture: Arc<CaptureService>,
 ) {
     tokio::spawn(async move {
         // 1) 自检 adb，并立即推送结果让界面脱离「正在查找 adb…」
@@ -372,12 +385,60 @@ pub fn start_device_tracker(
             return;
         };
 
+        // 1.5) 串行派发设备断线通知给 MirrorService & CaptureService，防止快断快连乱序竞态
+        let (notify_tx, mut notify_rx) =
+            tokio::sync::mpsc::unbounded_channel::<(Vec<DeviceSession>, Vec<String>)>();
+        {
+            let mirror_ev = Arc::clone(&mirror);
+            let capture_ev = Arc::clone(&capture);
+            tokio::spawn(async move {
+                while let Some((changed, removed)) = notify_rx.recv().await {
+                    mirror_ev.on_devices_changed(&changed, &removed).await;
+                    capture_ev.on_devices_changed(&changed, &removed).await;
+                }
+            });
+        }
+
+        // 1.6) 后台独立协程补全设备型号与 Android 版本，绝不阻塞 track-devices 流读取
+        let attempts: Arc<Mutex<HashMap<String, u8>>> = Arc::new(Mutex::new(HashMap::new()));
+        let enrich_notify = Arc::new(tokio::sync::Notify::new());
+        {
+            let adb_enrich = adb_path.clone();
+            let devices_enrich = Arc::clone(&devices);
+            let adb_state_enrich = Arc::clone(&adb_state);
+            let attempts_enrich = Arc::clone(&attempts);
+            let bus_enrich = bus.clone();
+            let notify_enrich = Arc::clone(&enrich_notify);
+            tokio::spawn(async move {
+                loop {
+                    notify_enrich.notified().await;
+                    let mut local_attempts = attempts_enrich
+                        .lock()
+                        .map(|m| m.clone())
+                        .unwrap_or_default();
+                    enrich_online_devices(
+                        &adb_enrich,
+                        &devices_enrich,
+                        &adb_state_enrich,
+                        &mut local_attempts,
+                        &bus_enrich,
+                    )
+                    .await;
+                    if let Ok(mut guard) = attempts_enrich.lock() {
+                        for (k, v) in local_attempts {
+                            guard.insert(k, v);
+                        }
+                    }
+                }
+            });
+        }
+
         // 2) 周期性清理掉线超 30 分钟的设备会话
         {
             let bus_gc = bus.clone();
             let devices_gc = Arc::clone(&devices);
             let adb_gc = Arc::clone(&adb_state);
-            let mirror_gc = Arc::clone(&mirror);
+            let notify_gc = notify_tx.clone();
             tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(Duration::from_millis(DEFAULT_GC_INTERVAL_MS));
                 ticker.tick().await;
@@ -388,7 +449,7 @@ pub fn start_device_tracker(
                         .map(|mut m| m.gc(now_ms()))
                         .unwrap_or_default();
                     if !removed.is_empty() {
-                        mirror_gc.on_devices_changed(&[], &removed).await;
+                        let _ = notify_gc.send((Vec::new(), removed.clone()));
                         let adb = adb_gc
                             .lock()
                             .map(|s| s.clone())
@@ -400,15 +461,21 @@ pub fn start_device_tracker(
         }
 
         // 3) 先用 `adb devices -l` 拉一次首屏快照（自带型号），减少冷启动闪烁
-        let mut attempts: HashMap<String, u8> = HashMap::new();
         if let Ok(initial) = AdbClient::host()
-            .run(&adb_path, &["devices", "-l"], 4_000)
+            .run(&adb_path, &["devices", "-l"], DEFAULT_DEVICES_TIMEOUT_MS)
             .await
         {
             if initial.code == Some(0) {
                 let items = parse_device_lines(&initial.stdout);
-                apply_and_emit(&bus, &devices, &adb_state, &mirror, &mut attempts, &items);
-                enrich_online_devices(&adb_path, &devices, &adb_state, &mut attempts, &bus).await;
+                apply_and_emit(
+                    &bus,
+                    &devices,
+                    &adb_state,
+                    &notify_tx,
+                    &enrich_notify,
+                    &attempts,
+                    &items,
+                );
             }
         }
 
@@ -426,29 +493,36 @@ pub fn start_device_tracker(
                 if let Some(mut stdout) = child.stdout.take() {
                     let mut decoder = FrameDecoder::new();
                     let mut buf = [0u8; 4096];
+                    let startup_deadline = tokio::time::Instant::now()
+                        + Duration::from_millis(TRACK_DEVICES_STARTUP_TIMEOUT_MS);
+                    let mut got_first_frame = false;
                     loop {
-                        match stdout.read(&mut buf).await {
+                        let read_result = if got_first_frame {
+                            stdout.read(&mut buf).await
+                        } else {
+                            match tokio::time::timeout_at(startup_deadline, stdout.read(&mut buf)).await
+                            {
+                                Ok(res) => res,
+                                Err(_) => break,
+                            }
+                        };
+                        match read_result {
                             Ok(0) => break,
                             Ok(n) => {
                                 let frames = decoder.push(&buf[..n]);
-                                for frame in frames {
-                                    let items = parse_device_lines(&frame);
+                                // 若单次读出多帧，只对最终有效帧触发快照应用与补全，避免中间态抖动
+                                if let Some(last_frame) = frames.last() {
+                                    got_first_frame = true;
+                                    let items = parse_device_lines(last_frame);
                                     apply_and_emit(
                                         &bus,
                                         &devices,
                                         &adb_state,
-                                        &mirror,
-                                        &mut attempts,
+                                        &notify_tx,
+                                        &enrich_notify,
+                                        &attempts,
                                         &items,
                                     );
-                                    enrich_online_devices(
-                                        &adb_path,
-                                        &devices,
-                                        &adb_state,
-                                        &mut attempts,
-                                        &bus,
-                                    )
-                                    .await;
                                 }
                             }
                             Err(_) => break,
@@ -461,14 +535,20 @@ pub fn start_device_tracker(
             // 降级轮询一次再尝试重连 track-devices
             tokio::time::sleep(Duration::from_millis(DEFAULT_POLL_INTERVAL_MS)).await;
             if let Ok(res) = AdbClient::host()
-                .run(&adb_path, &["devices", "-l"], 4_000)
+                .run(&adb_path, &["devices", "-l"], DEFAULT_DEVICES_TIMEOUT_MS)
                 .await
             {
                 if res.code == Some(0) {
                     let items = parse_device_lines(&res.stdout);
-                    apply_and_emit(&bus, &devices, &adb_state, &mirror, &mut attempts, &items);
-                    enrich_online_devices(&adb_path, &devices, &adb_state, &mut attempts, &bus)
-                        .await;
+                    apply_and_emit(
+                        &bus,
+                        &devices,
+                        &adb_state,
+                        &notify_tx,
+                        &enrich_notify,
+                        &attempts,
+                        &items,
+                    );
                 }
             }
         }

@@ -48,10 +48,56 @@ impl MirrorView {
 
         let serial = session.serial.clone();
 
+        // Windows：先拿到嵌入子窗原子句柄，以便关闭窗口前同步解绑，防止跨进程 WM_DESTROY 阻塞 SDL3
+        #[cfg(target_os = "windows")]
+        let child_hwnd_for_close: Option<Arc<std::sync::atomic::AtomicIsize>> = {
+            if let Ok(handle) = window.window_handle() {
+                if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                    let host_hwnd = win32.hwnd.get();
+                    crate::tray_win::apply_window_icon(host_hwnd);
+                    let scale = window.scale_factor() as f64;
+                    let core_embed = Arc::clone(&core);
+                    let serial_embed = serial.clone();
+                    let handles = core_embed
+                        .rt
+                        .block_on(core_embed.mirror.session_handles(&serial_embed));
+                    let child_for_close = if let Some((vs_arc, child_arc)) = handles {
+                        hash_core::mirror::embed_win::install_aspect_lock(
+                            host_hwnd,
+                            vs_arc,
+                            Arc::clone(&child_arc),
+                        );
+                        Some(child_arc)
+                    } else {
+                        None
+                    };
+                    let rt_embed = core_embed.rt.clone();
+                    rt_embed.spawn(async move {
+                        core_embed
+                            .mirror
+                            .attach_windows_host(&serial_embed, host_hwnd, scale)
+                            .await;
+                    });
+                    child_for_close
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
         // 关闭投屏窗口即自动结束对应设备的 scrcpy 进程
         let core_close = Arc::clone(&core);
         let serial_close = serial.clone();
         window.on_window_should_close(cx, move |_win, cx| {
+            #[cfg(target_os = "windows")]
+            if let Some(ref child_arc) = child_hwnd_for_close {
+                let h = child_arc.swap(0, std::sync::atomic::Ordering::SeqCst);
+                if h != 0 {
+                    hash_core::mirror::embed_win::detach_child(h);
+                }
+            }
             cx.global_mut::<HashGlobal>()
                 .mirror_windows
                 .remove(&serial_close);
@@ -62,32 +108,6 @@ impl MirrorView {
             });
             true
         });
-
-        // Windows：把 GPUI 原生窗口 HWND 挂接给 embed_win（WM_SIZING 锁比例 + SetParent 嵌入 + 焦点守护）
-        #[cfg(target_os = "windows")]
-        if let Ok(handle) = window.window_handle() {
-            if let RawWindowHandle::Win32(win32) = handle.as_raw() {
-                let host_hwnd = win32.hwnd.get() as isize;
-                crate::tray_win::apply_window_icon(host_hwnd);
-                let scale = window.scale_factor() as f64;
-                let core_embed = Arc::clone(&core);
-                let serial_embed = serial.clone();
-                // 在当前 GPUI 主 UI 线程直接安装 WM_SIZING / WM_PARENTNOTIFY 子类钩子
-                if let Some((vs_arc, child_arc)) = core_embed
-                    .rt
-                    .block_on(core_embed.mirror.session_handles(&serial_embed))
-                {
-                    hash_core::mirror::embed_win::install_aspect_lock(host_hwnd, vs_arc, child_arc);
-                }
-                let rt_embed = core_embed.rt.clone();
-                rt_embed.spawn(async move {
-                    core_embed
-                        .mirror
-                        .attach_windows_host(&serial_embed, host_hwnd, scale)
-                        .await;
-                });
-            }
-        }
 
         let mut rx = core.bus.subscribe();
         let serial_ev = serial.clone();
@@ -303,21 +323,23 @@ impl Render for MirrorView {
                                 )
                                 .child(div().text_color(theme::text_muted()).child(running_text)),
                         )
-                        .child(
-                            div()
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .child(
-                                    Button::new("m-reset-size")
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::RotateCcw)
-                                        .on_click(cx.listener(|this, _, win, cx| {
-                                            this.reset_window_size(win, cx);
-                                        })),
-                                ),
-                        ),
+                        .when(cfg!(target_os = "windows"), |hdr| {
+                            hdr.child(
+                                div()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child(
+                                        Button::new("m-reset-size")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::RotateCcw)
+                                            .on_click(cx.listener(|this, _, win, cx| {
+                                                this.reset_window_size(win, cx);
+                                            })),
+                                    ),
+                            )
+                        }),
                 ),
             )
             .child(

@@ -3033,8 +3033,6 @@ name = "hash-core"
 version = "2.0.0"
 dependencies = [
  "dirs 6.0.0",
- "objc2 0.6.5",
- "objc2-foundation 0.3.2",
  "serde",
  "serde_json",
  "tempfile",

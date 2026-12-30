@@ -6,10 +6,11 @@
 //! 3. `SetWindowPos(..., SWP_FRAMECHANGED)` + `MoveWindow` + `ShowWindow(SW_SHOW)`；
 //! 4. 定期/resize 后把 `child` 提到父窗口可见子窗口 z 序最顶（防止 WebView2 压住鼠标事件）。
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
-use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -249,15 +250,6 @@ pub fn clear_topmost(hwnd: isize) {
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
-            );
-            SetWindowPos(
-                h,
-                HWND_NOTOPMOST,
-                0,
-                0,
-                0,
-                0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
         }
@@ -412,6 +404,14 @@ fn dpi_scale_for(hwnd: HWND) -> f64 {
     } else {
         1.0
     }
+}
+
+/// 实时查询指定窗口所在显示器的 DPI 缩放系数（支持多屏不同 DPI 拖动切换）。
+pub fn dpi_scale_for_hwnd(hwnd: isize) -> f64 {
+    if hwnd == 0 {
+        return 1.0;
+    }
+    dpi_scale_for(hwnd as HWND)
 }
 
 unsafe extern "system" fn aspect_subclass_proc(
@@ -611,7 +611,34 @@ pub fn install_aspect_lock(
     }
 }
 
-static WIN_ANIMATION_GEN: AtomicU64 = AtomicU64::new(0);
+fn win_animation_gens() -> &'static Mutex<HashMap<isize, u64>> {
+    static GENS: OnceLock<Mutex<HashMap<isize, u64>>> = OnceLock::new();
+    GENS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn next_animation_gen(parent_hwnd: isize) -> u64 {
+    let mut guard = win_animation_gens()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let entry = guard.entry(parent_hwnd).or_insert(0);
+    *entry = entry.wrapping_add(1);
+    *entry
+}
+
+fn is_current_animation_gen(parent_hwnd: isize, gen: u64) -> bool {
+    win_animation_gens()
+        .lock()
+        .map(|g| g.get(&parent_hwnd).copied() == Some(gen))
+        .unwrap_or(false)
+}
+
+fn finish_animation_gen(parent_hwnd: isize, gen: u64) {
+    if let Ok(mut guard) = win_animation_gens().lock() {
+        if guard.get(&parent_hwnd).copied() == Some(gen) {
+            guard.remove(&parent_hwnd);
+        }
+    }
+}
 
 fn ease_out_cubic(t: f64) -> f64 {
     let clamped = t.clamp(0.0, 1.0);
@@ -636,8 +663,12 @@ pub fn spawn_smooth_window_resize(
     if parent_hwnd == 0 {
         return;
     }
-    let scale = if scale > 0.0 { scale } else { 1.0 };
-    let gen = WIN_ANIMATION_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let scale = if scale > 0.0 {
+        scale
+    } else {
+        dpi_scale_for_hwnd(parent_hwnd)
+    };
+    let gen = next_animation_gen(parent_hwnd);
 
     if child_hwnd != 0 {
         set_child_visible(child_hwnd, false);
@@ -728,7 +759,8 @@ pub fn spawn_smooth_window_resize(
         let mut interval = tokio::time::interval(Duration::from_millis(16));
         loop {
             interval.tick().await;
-            if WIN_ANIMATION_GEN.load(Ordering::SeqCst) != gen {
+            if !is_current_animation_gen(parent_hwnd, gen) || !is_valid_window(parent_hwnd) {
+                finish_animation_gen(parent_hwnd, gen);
                 break;
             }
             let elapsed = start.elapsed().as_secs_f64() * 1000.0;
@@ -751,7 +783,8 @@ pub fn spawn_smooth_window_resize(
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
-            if is_done && child_hwnd != 0 {
+            if is_done && child_hwnd != 0 && is_valid_window(child_hwnd) {
+                let live_scale = dpi_scale_for_hwnd(parent_hwnd);
                 let mut cr = RECT {
                     left: 0,
                     top: 0,
@@ -766,18 +799,19 @@ pub fn spawn_smooth_window_resize(
                         )
                     } else {
                         (
-                            (target_w_dip as f64 * scale).round() as u32,
-                            (target_h_dip as f64 * scale).round() as u32,
+                            (target_w_dip as f64 * live_scale).round() as u32,
+                            (target_h_dip as f64 * live_scale).round() as u32,
                         )
                     }
                 };
-                let avail = available_rect(cw, ch, scale);
+                let avail = available_rect(cw, ch, live_scale);
                 let rect = fit_rect(avail, next_video.width, next_video.height);
                 position_child(parent_hwnd, child_hwnd, rect);
                 set_child_visible(child_hwnd, true);
             }
 
             if is_done {
+                finish_animation_gen(parent_hwnd, gen);
                 break;
             }
         }

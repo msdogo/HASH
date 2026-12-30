@@ -139,11 +139,15 @@ pub fn utc_ms(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i
     Some(secs * 1_000)
 }
 
-fn current_utc_year() -> i64 {
-    let secs = std::time::SystemTime::now()
+fn current_utc_ms() -> i64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn utc_year_of_ms(now_ms: i64) -> i64 {
+    let secs = now_ms.div_euclid(1_000);
     let days = secs.div_euclid(86_400) + 719_468;
     let era = days.div_euclid(146_097);
     let doe = days - era * 146_097;
@@ -153,6 +157,18 @@ fn current_utc_year() -> i64 {
     let mp = (5 * doy + 2) / 153;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     if m <= 2 { y + 1 } else { y }
+}
+
+/// 推算无年份 `ls` 时间列（如 `Dec 20 11:10`）所属年份：
+/// 若按当年拼出的时间戳比当前时间超前超过 24 小时，说明该文件修改于去年。
+fn infer_recent_year_ms(month: i64, day: i64, hour: i64, minute: i64, second: i64, now_ms: i64) -> Option<i64> {
+    let cur_year = utc_year_of_ms(now_ms);
+    let candidate = utc_ms(cur_year, month, day, hour, minute, second)?;
+    if candidate > now_ms + 86_400_000 {
+        utc_ms(cur_year - 1, month, day, hour, minute, second)
+    } else {
+        Some(candidate)
+    }
 }
 
 fn parse_month(word: &str) -> Option<i64> {
@@ -240,7 +256,7 @@ fn parse_time_column(rest: &str) -> Option<(i64, &str)> {
             return None;
         }
         if let Some((h, mi, s)) = parse_hhmmss(third) {
-            let ms = utc_ms(current_utc_year(), month, day, h, mi, s)?;
+            let ms = infer_recent_year_ms(month, day, h, mi, s, current_utc_ms())?;
             return Some((ms, &after_third[1..]));
         }
         if third.len() == 4 {
@@ -513,5 +529,17 @@ lrw-r--r-- 1 root root 19 2026-11-18 16:54 a -> b -> /storage/emulated/0\r\n";
         assert_eq!(list[0].name, "/sdcard/a|b.txt");
         assert_eq!(base_name(&list[0].name), "a|b.txt");
         assert_eq!(list[0].mtime, 1_700_000_000_000);
+    }
+
+    #[test]
+    fn infers_previous_year_for_recent_ls_month_day_across_new_year() {
+        // 假定当前为 2026-01-05 12:00 UTC，文件时间戳为 "Dec 20 11:10" → 应推算为 2025-12-20
+        let jan5 = utc_ms(2026, 1, 5, 12, 0, 0).unwrap();
+        let dec20 = infer_recent_year_ms(12, 20, 11, 10, 0, jan5).unwrap();
+        assert_eq!(dec20, utc_ms(2025, 12, 20, 11, 10, 0).unwrap());
+
+        // 若为当年早些时候（Jan 3），保持 2026
+        let jan3 = infer_recent_year_ms(1, 3, 9, 0, 0, jan5).unwrap();
+        assert_eq!(jan3, utc_ms(2026, 1, 3, 9, 0, 0).unwrap());
     }
 }

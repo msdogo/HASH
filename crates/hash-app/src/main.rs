@@ -9,13 +9,14 @@ mod tray_win;
 mod views;
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use gpui_kit::base::Root;
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
+#[cfg(target_os = "windows")]
+use hash_core::i18n::Lang;
 use hash_core::CoreContext;
 
 #[cfg(target_os = "windows")]
@@ -25,6 +26,11 @@ use crate::app_state::HashGlobal;
 use crate::views::main_window::MainView;
 
 fn main() {
+    #[cfg(target_os = "windows")]
+    if !tray_win::ensure_single_instance() {
+        return;
+    }
+
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -63,8 +69,13 @@ fn main() {
                 #[cfg(target_os = "windows")]
                 if let Ok(handle) = window.window_handle() {
                     if let RawWindowHandle::Win32(win32) = handle.as_raw() {
-                        let main_hwnd = win32.hwnd.get() as isize;
-                        tray_win::start_tray(main_hwnd, Arc::new(AtomicBool::new(false)));
+                        let main_hwnd = win32.hwnd.get();
+                        let init_lang = core_main
+                            .settings
+                            .lock()
+                            .map(|s| Lang::from_code(&s.get_language()))
+                            .unwrap_or(Lang::Zh);
+                        tray_win::start_tray(main_hwnd, init_lang);
                     }
                 }
 

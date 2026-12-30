@@ -179,6 +179,7 @@ impl AdbClient {
             }
             String::from_utf8_lossy(&buf).into_owned()
         });
+        let stderr_abort = stderr_handle.abort_handle();
 
         let exec = async {
             let mut out_buf: Vec<u8> = Vec::with_capacity(max_stdout_bytes.min(8192));
@@ -209,16 +210,9 @@ impl AdbClient {
                 child.wait().await.ok().and_then(|s| s.code())
             };
             let stderr = stderr_handle.await.unwrap_or_default();
-            // 若恰巧在 UTF-8 多字节字符中间截断，回退掉末尾不完整的 UTF-8 尾部字节，避免出现 U+FFFD
-            while !out_buf.is_empty() && std::str::from_utf8(&out_buf).is_err() {
-                if let Err(err) = std::str::from_utf8(&out_buf) {
-                    if err.error_len().is_none() {
-                        out_buf.truncate(err.valid_up_to());
-                        break;
-                    } else {
-                        break;
-                    }
-                }
+            // 若恰巧在 UTF-8 多字节字符中间截断，回退掉末尾最多 3 字节的不完整 UTF-8 尾部，避免末尾 U+FFFD
+            if overflow {
+                trim_incomplete_utf8_tail(&mut out_buf);
             }
             CappedRunResult {
                 code,
@@ -231,9 +225,37 @@ impl AdbClient {
         match tokio::time::timeout(Duration::from_millis(timeout_ms), exec).await {
             Ok(res) => Ok(res),
             Err(_) => {
+                stderr_abort.abort();
                 let _ = child.kill().await;
                 Err(E_TIMEOUT)
             }
+        }
+    }
+}
+
+fn trim_incomplete_utf8_tail(buf: &mut Vec<u8>) {
+    let check_start = buf.len().saturating_sub(4);
+    for i in (check_start..buf.len()).rev() {
+        let b = buf[i];
+        // ASCII 字节本身完整，无需继续向前看
+        if b < 0x80 {
+            break;
+        }
+        // 找到最后一个 UTF-8 首字节（非续字节 10xxxxxx）
+        if (b & 0xC0) != 0x80 {
+            let expected_len = if (b & 0xE0) == 0xC0 {
+                2
+            } else if (b & 0xF0) == 0xE0 {
+                3
+            } else if (b & 0xF8) == 0xF0 {
+                4
+            } else {
+                break;
+            };
+            if buf.len() - i < expected_len {
+                buf.truncate(i);
+            }
+            break;
         }
     }
 }

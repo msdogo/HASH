@@ -17,14 +17,14 @@ use crate::adb::binary::AdbState;
 use crate::adb::client::AdbClient;
 use crate::adb::shellsafe::shell_quote;
 use crate::capture::service::{
-    cleanup_remote_now, prepare_temp_dir, sanitize_serial, sweep_stale,
+    cleanup_remote_now, prepare_temp_dir, sanitize_serial,
 };
 use crate::devices::manager::now_ms;
 use crate::devices::{DeviceManager, DeviceSession, DeviceStatus};
 use crate::error::{
     E_ADB_NOT_FOUND, E_BAD_ARGS, E_BAD_COMMAND, E_BATCH_PARAM, E_DEVICE_OFFLINE,
-    E_NOT_A_DIRECTORY, E_NOT_FOUND, E_NO_PERMISSION, E_NO_SPACE, E_OP_FAILED, E_PROTECTED_PATH,
-    E_SYNC_FAILED,
+    E_INVALID_PATH, E_NOT_A_DIRECTORY, E_NOT_FOUND, E_NO_PERMISSION, E_NO_SPACE, E_OP_FAILED,
+    E_PROTECTED_PATH, E_SYNC_FAILED,
 };
 use crate::fs::local::resolve_local_path;
 use crate::fs::path_guard::check_remote_path;
@@ -143,7 +143,6 @@ impl BatchService {
                 };
                 let client = AdbClient::for_serial(&serial);
                 let remote_dir = prepare_temp_dir(&client, &adb, &serial).await;
-                sweep_stale(&client, &adb, &remote_dir, "adbfm-shot-*.png").await;
 
                 let remote_path = format!(
                     "{}/adbfm-shot-{}-{}.png",
@@ -216,7 +215,7 @@ impl BatchService {
             Err(_) => return fail_all(serials, E_NOT_FOUND),
         };
         if !meta.is_file() {
-            return fail_all(serials, E_NOT_A_DIRECTORY);
+            return fail_all(serials, E_INVALID_PATH);
         }
         if meta.len() == 0 {
             return fail_all(serials, E_BATCH_PARAM);
@@ -243,9 +242,15 @@ impl BatchService {
                     Ok(r) => r,
                     Err(code) => return BatchItemResult::fail(serial, code),
                 };
-                let combined = format!("{}{}", run.stdout, run.stderr);
-                let lower = combined.to_ascii_lowercase();
-                if run.code != Some(0) || lower.contains("failure") || lower.contains("error") {
+                let combined = format!("{}\n{}", run.stdout, run.stderr);
+                let has_explicit_error = combined.lines().any(|line| {
+                    let t = line.trim_start().to_ascii_lowercase();
+                    t.starts_with("failure")
+                        || t.starts_with("error:")
+                        || t.starts_with("adb: error")
+                        || t.starts_with("adb: failed")
+                });
+                if run.code != Some(0) || has_explicit_error {
                     return BatchItemResult::fail(serial, classify_install_failure(&combined));
                 }
                 BatchItemResult::ok(serial, None, None)
@@ -278,7 +283,7 @@ impl BatchService {
                 Err(_) => return fail_all(serials, E_NOT_FOUND),
             };
             if !meta.is_file() {
-                return fail_all(serials, E_NOT_A_DIRECTORY);
+                return fail_all(serials, E_INVALID_PATH);
             }
         }
 

@@ -13,8 +13,13 @@ on:
           - macos
           - windows
   push:
+    branches:
+      - main
     tags:
       - 'v*'
+  pull_request:
+    branches:
+      - main
 
 jobs:
   build-macos:
@@ -37,19 +42,24 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+          components: clippy
 
       - name: Cache Rust artifacts
         uses: swatinem/rust-cache@v2
 
-      - name: Fetch platform-tools (adb) & scrcpy
+      - name: Fetch & verify platform-tools (adb) & scrcpy
         env:
           SCRCPY_ARCH: ${{ matrix.scrcpy_arch }}
         run: |
           node scripts/fetch-platform-tools.mjs
           node scripts/fetch-scrcpy.mjs
+          node scripts/assert-platform-tools.mjs
+          node scripts/assert-scrcpy.mjs
 
-      - name: Run Rust unit tests
-        run: cargo test --workspace
+      - name: Run Clippy & Rust unit tests
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
 
       - name: Build pure-Rust GPUI release binary
         run: cargo build --release --target ${{ matrix.target }} -p hash-app
@@ -96,17 +106,22 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
+          components: clippy
 
       - name: Cache Rust artifacts
         uses: swatinem/rust-cache@v2
 
-      - name: Fetch platform-tools (adb) & scrcpy
+      - name: Fetch & verify platform-tools (adb) & scrcpy
         run: |
           node scripts/fetch-platform-tools.mjs
           node scripts/fetch-scrcpy.mjs
+          node scripts/assert-platform-tools.mjs
+          node scripts/assert-scrcpy.mjs
 
-      - name: Run Rust unit tests
-        run: cargo test --workspace
+      - name: Run Clippy & Rust unit tests
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
 
       - name: Build pure-Rust GPUI release binary
         run: cargo build --release --target x86_64-pc-windows-msvc -p hash-app

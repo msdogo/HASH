@@ -21,6 +21,8 @@ use tokio::sync::watch;
 use crate::adb::binary::AdbState;
 use crate::adb::client::configure_background_command;
 use crate::device::{screen_of, ScreenSize};
+#[cfg(target_os = "windows")]
+use crate::device::try_screen_of;
 use crate::devices::manager::now_ms;
 use crate::devices::{DeviceManager, DeviceSession, DeviceStatus};
 use crate::error::{E_ADB_NOT_FOUND, E_MIRROR_START_FAILED, E_NO_SERIAL};
@@ -186,11 +188,8 @@ impl MirrorService {
             extra_args.push(format!("--max-fps={}", max_fps));
         }
 
-        let effective_max_size = if max_size == 0 {
-            screen.width.max(screen.height)
-        } else {
-            max_size
-        };
+        // max_size == 0 表示原生分辨率（scrcpy 不传 --max-size，video_size_for(screen, 0) 原样返回 screen）
+        let effective_max_size = max_size;
 
         let embedded = cfg!(target_os = "windows");
         let argv = build_scrcpy_args(&ScrcpyArgsConfig {
@@ -347,7 +346,7 @@ impl MirrorService {
         self: &Arc<Self>,
         serial: &str,
         host_hwnd: isize,
-        scale_factor: f64,
+        _initial_scale_factor: f64,
     ) {
         let Some((token, child_hwnd_arc, parent_hwnd_arc, video_size_arc, rotation_arc, stop_rx, adb_path)) = ({
             let guard = self.sessions.lock().await;
@@ -402,12 +401,13 @@ impl MirrorService {
                 return;
             }
 
-            let rect = compute_host_embedded_rect(parent_hwnd, scale_factor, &video_size_arc);
+            let live_scale = embed_win::dpi_scale_for_hwnd(parent_hwnd);
+            let rect = compute_host_embedded_rect(parent_hwnd, live_scale, &video_size_arc);
             if embed_win::embed_child(parent_hwnd, scrcpy_hwnd, rect) {
                 child_hwnd_arc.store(scrcpy_hwnd, Ordering::SeqCst);
             }
 
-            // 250ms 看门狗：维护 z 序、几何自愈、修饰键防卡死、1.5s 横竖屏跟随
+            // 250ms 看门狗：维护 z 序、实时 DPI 几何自愈、修饰键防卡死、1.5s 横竖屏跟随
             let mut tick: u32 = 0;
             loop {
                 tokio::select! {
@@ -421,9 +421,10 @@ impl MirrorService {
                 }
                 embed_win::clear_topmost(parent_hwnd);
                 embed_win::release_stuck_modifiers(scrcpy_hwnd, false);
+                let live_scale = embed_win::dpi_scale_for_hwnd(parent_hwnd);
                 if !rotation_arc.load(Ordering::Relaxed) {
                     let expected =
-                        compute_host_embedded_rect(parent_hwnd, scale_factor, &video_size_arc);
+                        compute_host_embedded_rect(parent_hwnd, live_scale, &video_size_arc);
                     if !embed_win::child_size_matches(scrcpy_hwnd, expected) {
                         embed_win::position_child(parent_hwnd, scrcpy_hwnd, expected);
                     } else {
@@ -436,11 +437,14 @@ impl MirrorService {
                         .lock()
                         .map(|v| v.is_portrait())
                         .unwrap_or(true);
-                    let probed = screen_of(&serial_embed, &adb_path).await;
-                    if probed.is_portrait() != cur_portrait {
-                        svc_embed
-                            .apply_rotated_screen(&serial_embed, probed, scale_factor)
-                            .await;
+                    // 仅在 ADB 探测成功时判断横竖屏变化，超时/抖动绝不回退默认竖屏误翻转
+                    if let Some(probed) = try_screen_of(&serial_embed, &adb_path).await {
+                        if probed.is_portrait() != cur_portrait {
+                            let scale_now = embed_win::dpi_scale_for_hwnd(parent_hwnd);
+                            svc_embed
+                                .apply_rotated_screen(&serial_embed, probed, scale_now)
+                                .await;
+                        }
                     }
                 }
             }

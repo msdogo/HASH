@@ -6,6 +6,7 @@
 //! - 底栏：可展开实时传输队列抽屉（进度条/取消/重试/清除已完成）
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
@@ -18,7 +19,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use hash_core::adb::list_parser::FileEntry;
 use hash_core::adb::AdbState;
-use hash_core::apps::service::{AppDetail, AppEntry, InstallProgress};
+use hash_core::apps::service::{AppDetail, AppEntry, InstallPhase, InstallProgress};
 use hash_core::batch::service::BatchRunData;
 use hash_core::devices::{DeviceSession, DeviceStatus, Transport};
 use hash_core::events::CoreEvent;
@@ -69,6 +70,7 @@ struct FileClipboard {
 pub struct MainView {
     core: Arc<CoreContext>,
     lang: Lang,
+    synced_placeholder_lang: Lang,
     app_icon: Arc<Image>,
     settings: SettingsData,
     adb: AdbState,
@@ -76,10 +78,16 @@ pub struct MainView {
     selected_serial: Option<String>,
     page: ActivePage,
 
+    // 异步请求代际号（防止快速切设备或目录时旧响应覆盖新状态）
+    dir_req_id: u64,
+    apps_req_id: u64,
+    app_detail_req_id: u64,
+
     // 文件页状态
     cwd: String,
     entries: Vec<FileEntry>,
     tz_offset_minutes: i32,
+    local_tz_offset_minutes: i32,
     files_loading: bool,
     show_hidden: bool,
     sort_key: SortKey,
@@ -104,7 +112,7 @@ pub struct MainView {
     app_search_input: Entity<InputState>,
     expanded_app: Option<String>,
     app_details: HashMap<String, AppDetail>,
-    app_icons: HashMap<String, Option<Arc<Image>>>,
+    app_icons: HashMap<String, Arc<Image>>,
     app_icons_loading: HashSet<String>,
     install_progress: Option<InstallProgress>,
     pending_app_danger: Option<(String, &'static str)>,
@@ -120,6 +128,7 @@ pub struct MainView {
     mirroring_serials: HashSet<String>,
     mirror_starting: HashSet<String>,
     transfer_snap: TransferSnapshot,
+    completed_fs_ids: HashSet<String>,
     transfer_open: bool,
     transfer_pinned: bool,
     transfer_auto_hide_gen: u64,
@@ -145,15 +154,47 @@ impl MainView {
             language: "zh".into(),
         });
         let lang = Lang::from_code(&settings.language);
+        let is_en = lang == Lang::En;
         let devices = core.devices_list();
         let adb = core.adb_snapshot();
         let transfer_snap = core.transfer.snapshot();
+        let completed_fs_ids: HashSet<String> = transfer_snap
+            .tasks
+            .iter()
+            .filter(|t| {
+                t.status == TransferStatus::Done
+                    && matches!(t.direction, Direction::Push | Direction::Copy | Direction::Move)
+            })
+            .map(|t| t.id.clone())
+            .collect();
 
-        let file_search_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索当前目录文件名..."));
-        let prompt_input = cx.new(|cx| InputState::new(window, cx).placeholder("输入名称..."));
-        let app_search_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索包名..."));
+        let file_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(if is_en {
+                "Search files in current directory..."
+            } else {
+                "搜索当前目录文件名..."
+            })
+        });
+        let prompt_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(if is_en {
+                "Enter name..."
+            } else {
+                "输入名称..."
+            })
+        });
+        let app_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(if is_en {
+                "Search package name..."
+            } else {
+                "搜索包名..."
+            })
+        });
         let batch_shell_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("输入 adb shell 命令，例如 getprop ro.product.model")
+            InputState::new(window, cx).placeholder(if is_en {
+                "Enter adb shell command, e.g. getprop ro.product.model"
+            } else {
+                "输入 adb shell 命令，例如 getprop ro.product.model"
+            })
         });
 
         let mut subscriptions = Vec::new();
@@ -197,6 +238,12 @@ impl MainView {
                         let _ = this.update(cx, |view, cx| {
                             view.adb = batch.adb;
                             view.devices = list;
+                            // 掉线/移除设备同步清理录屏中状态，避免按钮卡死在「停止录屏」
+                            view.recording_serials.retain(|s| {
+                                view.devices
+                                    .iter()
+                                    .any(|d| d.serial == *s && d.status == DeviceStatus::Device)
+                            });
                             // 若当前未选中设备且有在线设备，自动选中第一台并加载目录
                             if view.selected_serial.is_none() {
                                 if let Some(first) = view
@@ -214,6 +261,8 @@ impl MainView {
                     Ok(CoreEvent::SettingsChanged(snap)) => {
                         let _ = this.update(cx, |view, cx| {
                             view.lang = Lang::from_code(&snap.language);
+                            #[cfg(target_os = "windows")]
+                            crate::tray_win::set_lang(view.lang);
                             view.settings = snap;
                             cx.notify();
                         });
@@ -222,29 +271,26 @@ impl MainView {
                         let _ = this.update(cx, |view, cx| {
                             let had_active = view.transfer_snap.running + view.transfer_snap.queued;
                             let now_active = snap.running + snap.queued;
-                            let prev_done_fs = view
-                                .transfer_snap
-                                .tasks
-                                .iter()
-                                .filter(|t| {
-                                    t.status == TransferStatus::Done
-                                        && matches!(
-                                            t.direction,
-                                            Direction::Push | Direction::Copy | Direction::Move
-                                        )
-                                })
-                                .count();
-                            let now_done_fs = snap
-                                .tasks
-                                .iter()
-                                .filter(|t| {
-                                    t.status == TransferStatus::Done
-                                        && matches!(
-                                            t.direction,
-                                            Direction::Push | Direction::Copy | Direction::Move
-                                        )
-                                })
-                                .count();
+                            let mut cur_device_fs_completed = false;
+                            let active_serial = view.selected_serial.as_deref();
+                            for t in &snap.tasks {
+                                if t.status == TransferStatus::Done
+                                    && matches!(
+                                        t.direction,
+                                        Direction::Push | Direction::Copy | Direction::Move
+                                    )
+                                    && view.completed_fs_ids.insert(t.id.clone())
+                                    && active_serial == Some(t.serial.as_str())
+                                {
+                                    cur_device_fs_completed = true;
+                                }
+                            }
+                            // 同步淘汰已从队列移除的历史任务 ID，防止集合无限增长
+                            let live_ids: HashSet<&str> =
+                                snap.tasks.iter().map(|t| t.id.as_str()).collect();
+                            view.completed_fs_ids
+                                .retain(|id| live_ids.contains(id.as_str()));
+
                             view.transfer_snap = snap;
                             if had_active == 0 && now_active > 0 {
                                 view.open_transfer_auto(cx);
@@ -255,7 +301,7 @@ impl MainView {
                             {
                                 view.schedule_transfer_auto_hide(cx);
                             }
-                            if now_done_fs > prev_done_fs && view.page == ActivePage::Files {
+                            if cur_device_fs_completed && view.page == ActivePage::Files {
                                 let reload = view.cwd.clone();
                                 view.load_dir(reload, cx);
                             }
@@ -310,18 +356,24 @@ impl MainView {
             .map(|s| s.get_sidebar_width())
             .unwrap_or(hash_core::settings::DEFAULT_SIDEBAR_WIDTH);
 
+        let local_tz = theme::local_tz_offset_minutes();
         let mut view = Self {
             core,
             lang,
+            synced_placeholder_lang: lang,
             app_icon,
             settings,
             adb,
             devices,
             selected_serial: None,
             page: ActivePage::Files,
+            dir_req_id: 0,
+            apps_req_id: 0,
+            app_detail_req_id: 0,
             cwd: "/sdcard".to_string(),
             entries: Vec::new(),
-            tz_offset_minutes: 480,
+            tz_offset_minutes: local_tz,
+            local_tz_offset_minutes: local_tz,
             files_loading: false,
             show_hidden: false,
             sort_key: SortKey::Name,
@@ -354,6 +406,7 @@ impl MainView {
             mirroring_serials: HashSet::new(),
             mirror_starting: HashSet::new(),
             transfer_snap,
+            completed_fs_ids,
             transfer_open: false,
             transfer_pinned: false,
             transfer_auto_hide_gen: 0,
@@ -452,6 +505,9 @@ impl MainView {
         let Ok(adb_path) = self.core.require_device_and_adb(&serial) else {
             return;
         };
+        self.dir_req_id = self.dir_req_id.wrapping_add(1);
+        let req_id = self.dir_req_id;
+        let req_serial = serial.clone();
         self.files_loading = true;
         self.selected_names.clear();
         self.last_selected_name = None;
@@ -467,6 +523,11 @@ impl MainView {
                 .unwrap_or(Err(hash_core::error::E_LIST_FAILED));
 
             let _ = this.update(cx, |view, cx| {
+                if view.dir_req_id != req_id
+                    || view.selected_serial.as_deref() != Some(req_serial.as_str())
+                {
+                    return;
+                }
                 view.files_loading = false;
                 match res {
                     Ok(data) => {
@@ -474,10 +535,8 @@ impl MainView {
                         view.entries = data.entries;
                         view.tz_offset_minutes = data.tz_offset_minutes;
                         view.banner = None;
-                        if let Some(ref s) = view.selected_serial {
-                            if let Ok(mut store) = view.core.settings.lock() {
-                                store.set_device_cwd(s, &data.dir);
-                            }
+                        if let Ok(mut store) = view.core.settings.lock() {
+                            store.set_device_cwd(&req_serial, &data.dir);
                         }
                     }
                     Err(code) => {
@@ -528,7 +587,61 @@ impl MainView {
         }
         if entry.is_link {
             if let Some(ref target) = entry.link_target_resolved {
-                self.load_dir(target.clone(), cx);
+                let Some(serial) = self.selected_serial.clone() else {
+                    return;
+                };
+                let Ok(adb_path) = self.core.require_device_and_adb(&serial) else {
+                    return;
+                };
+                self.dir_req_id = self.dir_req_id.wrapping_add(1);
+                let req_id = self.dir_req_id;
+                let req_serial = serial.clone();
+                let target_dir = target.clone();
+                let link_path = remote_join(&self.cwd, &entry.name);
+                self.files_loading = true;
+                cx.notify();
+
+                let core = Arc::clone(&self.core);
+                cx.spawn(async move |this, cx| {
+                    let res = core
+                        .rt
+                        .spawn(async move {
+                            list_dir_detailed(&serial, &adb_path, &target_dir).await
+                        })
+                        .await
+                        .unwrap_or(Err(hash_core::error::E_LIST_FAILED));
+
+                    let _ = this.update(cx, |view, cx| {
+                        if view.dir_req_id != req_id
+                            || view.selected_serial.as_deref() != Some(req_serial.as_str())
+                        {
+                            return;
+                        }
+                        view.files_loading = false;
+                        match res {
+                            Ok(data) => {
+                                view.cwd = data.dir.clone();
+                                view.entries = data.entries;
+                                view.tz_offset_minutes = data.tz_offset_minutes;
+                                view.selected_names.clear();
+                                view.last_selected_name = None;
+                                view.banner = None;
+                                if let Ok(mut store) = view.core.settings.lock() {
+                                    store.set_device_cwd(&req_serial, &data.dir);
+                                }
+                            }
+                            // 指向普通文件的软链接：自动回退为下载该文件
+                            Err(hash_core::error::E_NOT_A_DIRECTORY) => {
+                                view.enqueue_download_paths(vec![link_path], cx);
+                            }
+                            Err(code) => {
+                                view.banner = Some((true, error_text(view.lang, code).to_string()));
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
                 return;
             }
         }
@@ -608,12 +721,24 @@ impl MainView {
         let Some(serial) = self.selected_serial.clone() else {
             return;
         };
+        let total = paths.len();
         let files: Vec<String> = paths
             .into_iter()
             .filter(|p| p.is_file())
             .map(|p| p.to_string_lossy().to_string())
             .collect();
         if files.is_empty() {
+            if total > 0 {
+                self.banner = Some((
+                    false,
+                    self.t(
+                        "暂不支持直接上传文件夹，请拖入或选择文件",
+                        "Folder upload is not supported yet; drop or select files instead",
+                    )
+                    .to_string(),
+                ));
+                cx.notify();
+            }
             return;
         }
         let dst_dir = self.cwd.clone();
@@ -657,14 +782,31 @@ impl MainView {
     }
 
     fn pick_and_upload(&mut self, cx: &mut Context<Self>) {
-        if let Some(files) = rfd::FileDialog::new().pick_files() {
-            self.upload_local_files(files, cx);
-        }
+        let rt = self.core.rt.clone();
+        cx.spawn(async move |this, cx| {
+            let picked = rt
+                .spawn(async move {
+                    rfd::AsyncFileDialog::new()
+                        .pick_files()
+                        .await
+                        .map(|list| list.into_iter().map(|h| h.path().to_path_buf()).collect::<Vec<_>>())
+                })
+                .await
+                .ok()
+                .flatten();
+            if let Some(files) = picked {
+                let _ = this.update(cx, |view, cx| {
+                    view.upload_local_files(files, cx);
+                });
+            }
+        })
+        .detach();
     }
 
     fn start_mkdir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.prompt_input.update(cx, |inp, cx| {
             inp.set_value("", window, cx);
+            inp.focus(window, cx);
         });
         self.inline_prompt = Some(InlinePrompt::Mkdir);
         cx.notify();
@@ -674,6 +816,7 @@ impl MainView {
         let old = entry.name.clone();
         self.prompt_input.update(cx, |inp, cx| {
             inp.set_value(old.clone(), window, cx);
+            inp.focus(window, cx);
         });
         self.inline_prompt = Some(InlinePrompt::Rename {
             from_path: remote_join(&self.cwd, &entry.name),
@@ -716,21 +859,22 @@ impl MainView {
         let input_val = self.prompt_input.read(cx).value().trim().to_string();
 
         cx.spawn(async move |this, cx| {
-            let err_opt: Option<&'static str> = match prompt {
+            let err_opt: Option<String> = match prompt {
                 InlinePrompt::Mkdir => {
                     if input_val.is_empty() {
-                        Some(hash_core::error::E_BAD_ARGS)
+                        Some(hash_core::error::E_BAD_ARGS.to_string())
                     } else {
                         core.rt
                             .spawn(async move { operations::mkdir(&serial, &adb, &cwd, &input_val).await })
                             .await
                             .unwrap_or(Err(hash_core::error::E_OP_FAILED))
                             .err()
+                            .map(str::to_string)
                     }
                 }
                 InlinePrompt::Rename { from_path, .. } => {
                     if input_val.is_empty() {
-                        Some(hash_core::error::E_BAD_ARGS)
+                        Some(hash_core::error::E_BAD_ARGS.to_string())
                     } else {
                         core.rt
                             .spawn(async move {
@@ -739,6 +883,7 @@ impl MainView {
                             .await
                             .unwrap_or(Err(hash_core::error::E_OP_FAILED))
                             .err()
+                            .map(str::to_string)
                     }
                 }
                 InlinePrompt::ConfirmDelete { paths, dirs } => {
@@ -747,19 +892,30 @@ impl MainView {
                         .spawn(async move { operations::remove(&serial, &adb, &paths, &dirs).await })
                         .await;
                     match data {
-                        Ok(res) => res
-                            .results
-                            .into_iter()
-                            .find(|r| !r.ok)
-                            .map(|_| hash_core::error::E_OP_PARTIAL),
-                        Err(_) => Some(hash_core::error::E_OP_FAILED),
+                        Ok(res) => {
+                            let failed: Vec<_> =
+                                res.results.iter().filter(|r| !r.ok).collect();
+                            if failed.is_empty() {
+                                None
+                            } else if failed.len() < res.results.len() {
+                                Some(hash_core::error::E_OP_PARTIAL.to_string())
+                            } else {
+                                Some(
+                                    failed[0]
+                                        .code
+                                        .clone()
+                                        .unwrap_or_else(|| hash_core::error::E_OP_FAILED.to_string()),
+                                )
+                            }
+                        }
+                        Err(_) => Some(hash_core::error::E_OP_FAILED.to_string()),
                     }
                 }
             };
 
             let _ = this.update(cx, |view, cx| {
                 if let Some(code) = err_opt {
-                    view.banner = Some((true, error_text(view.lang, code).to_string()));
+                    view.banner = Some((true, error_text(view.lang, &code).to_string()));
                 }
                 let reload_dir = view.cwd.clone();
                 view.load_dir(reload_dir, cx);
@@ -975,6 +1131,9 @@ impl MainView {
         let Some(serial) = self.selected_serial.clone() else {
             return;
         };
+        self.apps_req_id = self.apps_req_id.wrapping_add(1);
+        let req_id = self.apps_req_id;
+        let req_serial = serial.clone();
         self.apps_loading = true;
         cx.notify();
         let core = Arc::clone(&self.core);
@@ -986,6 +1145,11 @@ impl MainView {
                 .await
                 .unwrap_or(Err(hash_core::error::E_OP_FAILED));
             let _ = this.update(cx, |view, cx| {
+                if view.apps_req_id != req_id
+                    || view.selected_serial.as_deref() != Some(req_serial.as_str())
+                {
+                    return;
+                }
                 view.apps_loading = false;
                 match res {
                     Ok(list) => {
@@ -1047,8 +1211,11 @@ impl MainView {
                 });
                 let updated = this.update(cx, |view, cx| {
                     view.app_icons_loading.remove(&key);
-                    view.app_icons.insert(key, img_opt);
-                    cx.notify();
+                    // 仅缓存成功提取的图标，临时断线/超时失败不永久写死 None，便于重连或刷新后重试
+                    if let Some(img) = img_opt {
+                        view.app_icons.insert(key, img);
+                        cx.notify();
+                    }
                 });
                 if updated.is_err() {
                     break;
@@ -1072,6 +1239,9 @@ impl MainView {
         let Some(serial) = self.selected_serial.clone() else {
             return;
         };
+        self.app_detail_req_id = self.app_detail_req_id.wrapping_add(1);
+        let req_id = self.app_detail_req_id;
+        let req_serial = serial.clone();
         let core = Arc::clone(&self.core);
         let rt = core.rt.clone();
         let pkg_req = pkg.clone();
@@ -1081,6 +1251,11 @@ impl MainView {
                 .await
                 .unwrap_or(Err(hash_core::error::E_OP_FAILED));
             let _ = this.update(cx, |view, cx| {
+                if view.app_detail_req_id != req_id
+                    || view.selected_serial.as_deref() != Some(req_serial.as_str())
+                {
+                    return;
+                }
                 if let Ok(detail) = res {
                     view.app_details.insert(pkg, detail);
                     cx.notify();
@@ -1094,16 +1269,24 @@ impl MainView {
         let Some(serial) = self.selected_serial.clone() else {
             return;
         };
-        let Some(apk) = rfd::FileDialog::new()
-            .add_filter("Android APK", &["apk"])
-            .pick_file()
-        else {
-            return;
-        };
-        let apk_str = apk.to_string_lossy().to_string();
         let core = Arc::clone(&self.core);
         let rt = core.rt.clone();
         cx.spawn(async move |this, cx| {
+            let picked = rt
+                .spawn(async move {
+                    rfd::AsyncFileDialog::new()
+                        .add_filter("Android APK", &["apk"])
+                        .pick_file()
+                        .await
+                        .map(|h| h.path().to_path_buf())
+                })
+                .await
+                .ok()
+                .flatten();
+            let Some(apk) = picked else {
+                return;
+            };
+            let apk_str = apk.to_string_lossy().to_string();
             let res = rt
                 .spawn(async move { core.apps.install_apk(&serial, &apk_str).await })
                 .await
@@ -1179,7 +1362,15 @@ impl MainView {
                         if action == "uninstall" {
                             view.load_apps(cx);
                         }
-                        view.banner = Some((false, format!("{} · {}", action, info)));
+                        let action_label = match action {
+                            "launch" => view.t("已启动", "Launched"),
+                            "stop" => view.t("已强制停止", "Force stopped"),
+                            "pull" => view.t("已加入 APK 提取队列", "APK pull queued"),
+                            "clear" => view.t("已清除应用数据", "Cleared data"),
+                            "uninstall" => view.t("已卸载", "Uninstalled"),
+                            _ => action,
+                        };
+                        view.banner = Some((false, format!("{} · {}", action_label, info)));
                     }
                     Err(code) => {
                         view.banner = Some((true, error_text(view.lang, code).to_string()));
@@ -1206,16 +1397,37 @@ impl MainView {
         if serials.is_empty() || self.batch_running {
             return;
         }
-        let Some(dir) = rfd::FileDialog::new().pick_folder() else {
-            return;
-        };
-        let dst = dir.to_string_lossy().to_string();
-        self.batch_running = true;
-        self.open_transfer_auto(cx);
-        cx.notify();
         let core = Arc::clone(&self.core);
         let rt = core.rt.clone();
         cx.spawn(async move |this, cx| {
+            let picked = rt
+                .spawn(async move {
+                    rfd::AsyncFileDialog::new()
+                        .pick_folder()
+                        .await
+                        .map(|h| h.path().to_path_buf())
+                })
+                .await
+                .ok()
+                .flatten();
+            let Some(dir) = picked else {
+                return;
+            };
+            let dst = dir.to_string_lossy().to_string();
+            let started = this
+                .update(cx, |view, cx| {
+                    if view.batch_running {
+                        return false;
+                    }
+                    view.batch_running = true;
+                    view.open_transfer_auto(cx);
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+            if !started {
+                return;
+            }
             let res = rt
                 .spawn(async move { core.batch.screenshot(&serials, &dst).await })
                 .await
@@ -1234,18 +1446,37 @@ impl MainView {
         if serials.is_empty() || self.batch_running {
             return;
         }
-        let Some(apk) = rfd::FileDialog::new()
-            .add_filter("Android APK", &["apk"])
-            .pick_file()
-        else {
-            return;
-        };
-        let apk_str = apk.to_string_lossy().to_string();
-        self.batch_running = true;
-        cx.notify();
         let core = Arc::clone(&self.core);
         let rt = core.rt.clone();
         cx.spawn(async move |this, cx| {
+            let picked = rt
+                .spawn(async move {
+                    rfd::AsyncFileDialog::new()
+                        .add_filter("Android APK", &["apk"])
+                        .pick_file()
+                        .await
+                        .map(|h| h.path().to_path_buf())
+                })
+                .await
+                .ok()
+                .flatten();
+            let Some(apk) = picked else {
+                return;
+            };
+            let apk_str = apk.to_string_lossy().to_string();
+            let started = this
+                .update(cx, |view, cx| {
+                    if view.batch_running {
+                        return false;
+                    }
+                    view.batch_running = true;
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+            if !started {
+                return;
+            }
             let res = rt
                 .spawn(async move { core.batch.install(&serials, &apk_str).await })
                 .await
@@ -1264,19 +1495,40 @@ impl MainView {
         if serials.is_empty() || self.batch_running {
             return;
         }
-        let Some(picked) = rfd::FileDialog::new().pick_files() else {
-            return;
-        };
-        let files: Vec<String> = picked
-            .into_iter()
-            .map(|p| p.to_string_lossy().to_string())
-            .collect();
-        self.batch_running = true;
-        self.open_transfer_auto(cx);
-        cx.notify();
         let core = Arc::clone(&self.core);
         let rt = core.rt.clone();
         cx.spawn(async move |this, cx| {
+            let picked = rt
+                .spawn(async move {
+                    rfd::AsyncFileDialog::new()
+                        .pick_files()
+                        .await
+                        .map(|list| {
+                            list.into_iter()
+                                .map(|h| h.path().to_string_lossy().to_string())
+                                .collect::<Vec<_>>()
+                        })
+                })
+                .await
+                .ok()
+                .flatten();
+            let Some(files) = picked.filter(|f| !f.is_empty()) else {
+                return;
+            };
+            let started = this
+                .update(cx, |view, cx| {
+                    if view.batch_running {
+                        return false;
+                    }
+                    view.batch_running = true;
+                    view.open_transfer_auto(cx);
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+            if !started {
+                return;
+            }
             let res = rt
                 .spawn(async move { core.batch.push(&serials, &files, "/sdcard/Download").await })
                 .await
@@ -1761,7 +2013,8 @@ impl MainView {
 
     fn render_files_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let visible = self.visible_entries(cx);
-        let visible_names: Vec<String> = visible.iter().map(|e| e.name.clone()).collect();
+        let visible_names: Rc<Vec<String>> =
+            Rc::new(visible.iter().map(|e| e.name.clone()).collect());
         let dir_count = visible.iter().filter(|e| e.is_dir).count();
         let file_count = visible.len() - dir_count;
         let sel_count = self.selected_names.len();
@@ -1770,6 +2023,11 @@ impl MainView {
         let segments = theme::path_segments(&self.cwd);
         let can_up = theme::parent_dir(&self.cwd).is_some();
         let tz = self.tz_offset_minutes;
+        let active_clipboard = self
+            .clipboard
+            .as_ref()
+            .filter(|c| Some(c.serial.as_str()) == self.selected_serial.as_deref())
+            .cloned();
         let single_entry = if sel_count == 1 {
             self.entries
                 .iter()
@@ -1969,7 +2227,7 @@ impl MainView {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme::text_muted())
                     .child({
-                        let all_names = visible_names.clone();
+                        let all_names = Rc::clone(&visible_names);
                         div()
                             .w(px(20.))
                             .flex()
@@ -2166,8 +2424,8 @@ impl MainView {
                         let time_str = theme::format_mtime(entry.mtime, tz);
                         let entry_down = entry.clone();
                         let entry_chk_name = entry.name.clone();
-                        let row_names_down = visible_names.clone();
-                        let row_names_move = visible_names.clone();
+                        let row_names_down = Rc::clone(&visible_names);
+                        let row_names_move = Rc::clone(&visible_names);
 
                         div()
                             .id(SharedString::from(format!("frow-{}", idx)))
@@ -2353,22 +2611,22 @@ impl MainView {
                             )
                     })),
             )
-            // 底部居中玻璃质感浮动菜单栏（统一承载：删除确认 / 多选操作 / 剪贴板粘贴，并拦截鼠标事件防止透传到文件列表）
+            // 底部居中液态玻璃（Liquid Glass）悬浮胶囊菜单栏：立体折光渐变 + 顶部镜面高光线 + 多层光学阴影 + 拦截事件防透传
             .when(
                 matches!(self.inline_prompt, Some(InlinePrompt::ConfirmDelete { .. }))
                     || sel_count > 0
-                    || self.clipboard.is_some(),
+                    || active_clipboard.is_some(),
                 |d| {
                     let confirm_delete_count = match &self.inline_prompt {
                         Some(InlinePrompt::ConfirmDelete { paths, .. }) => Some(paths.len()),
                         _ => None,
                     };
-                    let clipboard_snap = self.clipboard.clone();
+                    let clipboard_snap = active_clipboard.clone();
 
                     d.child(
                         div()
                             .absolute()
-                            .bottom(px(36.))
+                            .bottom(px(38.))
                             .left_0()
                             .right_0()
                             .flex()
@@ -2376,6 +2634,7 @@ impl MainView {
                             .child(
                                 div()
                                     .id("float-action-bar")
+                                    .relative()
                                     .occlude()
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
@@ -2389,15 +2648,37 @@ impl MainView {
                                     .flex()
                                     .items_center()
                                     .gap_1()
-                                    .py_1p5()
-                                    .pl_3p5()
-                                    .pr_2()
-                                    .rounded_xl()
-                                    .bg(theme::glass_bar_bg())
+                                    .py(px(6.))
+                                    .pl(px(14.))
+                                    .pr(px(8.))
+                                    .rounded_full()
+                                    .bg(theme::liquid_glass_bg())
                                     .border_1()
-                                    .border_color(theme::glass_bar_border())
-                                    .shadow_xl()
-                                    .text_color(theme::bg_card())
+                                    .border_color(theme::liquid_glass_rim())
+                                    .shadow(theme::liquid_glass_shadows())
+                                    .text_color(theme::text_primary())
+                                    // 顶部镜面高光折射弧线
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .left(px(18.))
+                                            .right(px(18.))
+                                            .h(px(1.))
+                                            .rounded_full()
+                                            .bg(theme::white_alpha(0.95)),
+                                    )
+                                    // 底部柔和透光反光线
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .bottom_0()
+                                            .left(px(24.))
+                                            .right(px(24.))
+                                            .h(px(1.))
+                                            .rounded_full()
+                                            .bg(theme::white_alpha(0.55)),
+                                    )
                                     // 优先级 1：删除确认模式
                                     .when_some(confirm_delete_count, |bar, del_n| {
                                         bar.child(
@@ -2405,6 +2686,7 @@ impl MainView {
                                                 .mr_1()
                                                 .text_xs()
                                                 .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::text_primary())
                                                 .child(if self.lang == Lang::En {
                                                     format!("Delete {} item(s)?", del_n)
                                                 } else {
@@ -2416,7 +2698,7 @@ impl MainView {
                                                 .mx_1()
                                                 .h(px(16.))
                                                 .w(px(1.))
-                                                .bg(theme::white_alpha(0.18)),
+                                                .bg(theme::liquid_divider()),
                                         )
                                         .child(
                                             div()
@@ -2425,9 +2707,12 @@ impl MainView {
                                                 .items_center()
                                                 .gap_1()
                                                 .h(px(28.))
-                                                .px_2p5()
-                                                .rounded(px(7.))
-                                                .bg(theme::danger())
+                                                .px_3()
+                                                .rounded_full()
+                                                .bg(theme::liquid_danger_bg())
+                                                .border_1()
+                                                .border_color(theme::white_alpha(0.28))
+                                                .shadow(theme::liquid_danger_shadow())
                                                 .cursor_pointer()
                                                 .text_xs()
                                                 .font_weight(FontWeight::SEMIBOLD)
@@ -2444,15 +2729,15 @@ impl MainView {
                                                 .flex()
                                                 .items_center()
                                                 .h(px(28.))
-                                                .px_2()
-                                                .rounded_md()
+                                                .px_2p5()
+                                                .rounded_full()
                                                 .cursor_pointer()
                                                 .text_xs()
                                                 .font_weight(FontWeight::MEDIUM)
-                                                .text_color(theme::white_alpha(0.85))
+                                                .text_color(theme::text_secondary())
                                                 .hover(|s| {
-                                                    s.bg(theme::white_alpha(0.16))
-                                                        .text_color(theme::bg_card())
+                                                    s.bg(theme::liquid_chip_hover())
+                                                        .text_color(theme::text_primary())
                                                 })
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.inline_prompt = None;
@@ -2473,6 +2758,7 @@ impl MainView {
                                                         .mr_1()
                                                         .text_xs()
                                                         .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme::text_primary())
                                                         .child(format!(
                                                             "{} {} {}",
                                                             if clip.is_cut {
@@ -2489,7 +2775,7 @@ impl MainView {
                                                         .mx_1()
                                                         .h(px(16.))
                                                         .w(px(1.))
-                                                        .bg(theme::white_alpha(0.18)),
+                                                        .bg(theme::liquid_divider()),
                                                 )
                                                 .child(
                                                     div()
@@ -2498,11 +2784,14 @@ impl MainView {
                                                         .items_center()
                                                         .gap_1()
                                                         .h(px(28.))
-                                                        .px_2p5()
-                                                        .rounded(px(7.))
-                                                        .bg(theme::accent_orange())
+                                                        .px_3()
+                                                        .rounded_full()
+                                                        .bg(theme::liquid_orange_bg())
+                                                        .border_1()
+                                                        .border_color(theme::white_alpha(0.32))
+                                                        .shadow(theme::liquid_orange_shadow())
                                                         .hover(|s| {
-                                                            s.bg(theme::accent_orange_hover())
+                                                            s.bg(theme::liquid_orange_hover_bg())
                                                         })
                                                         .cursor_pointer()
                                                         .text_xs()
@@ -2521,15 +2810,15 @@ impl MainView {
                                                         .flex()
                                                         .items_center()
                                                         .h(px(28.))
-                                                        .px_2()
-                                                        .rounded_md()
+                                                        .px_2p5()
+                                                        .rounded_full()
                                                         .cursor_pointer()
                                                         .text_xs()
                                                         .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(theme::white_alpha(0.85))
+                                                        .text_color(theme::text_secondary())
                                                         .hover(|s| {
-                                                            s.bg(theme::white_alpha(0.16))
-                                                                .text_color(theme::bg_card())
+                                                            s.bg(theme::liquid_chip_hover())
+                                                                .text_color(theme::text_primary())
                                                         })
                                                         .on_click(cx.listener(|this, _, _, cx| {
                                                             this.clipboard = None;
@@ -2549,6 +2838,7 @@ impl MainView {
                                                     .mr_1()
                                                     .text_xs()
                                                     .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme::text_primary())
                                                     .child(if self.lang == Lang::En {
                                                         format!("{} selected", sel_count)
                                                     } else {
@@ -2560,7 +2850,7 @@ impl MainView {
                                                     .mx_1()
                                                     .h(px(16.))
                                                     .w(px(1.))
-                                                    .bg(theme::white_alpha(0.18)),
+                                                    .bg(theme::liquid_divider()),
                                             )
                                             .child(
                                                 div()
@@ -2569,10 +2859,15 @@ impl MainView {
                                                     .items_center()
                                                     .gap_1()
                                                     .h(px(28.))
-                                                    .px_2p5()
-                                                    .rounded(px(7.))
-                                                    .bg(theme::accent_orange())
-                                                    .hover(|s| s.bg(theme::accent_orange_hover()))
+                                                    .px_3()
+                                                    .rounded_full()
+                                                    .bg(theme::liquid_orange_bg())
+                                                    .border_1()
+                                                    .border_color(theme::white_alpha(0.32))
+                                                    .shadow(theme::liquid_orange_shadow())
+                                                    .hover(|s| {
+                                                        s.bg(theme::liquid_orange_hover_bg())
+                                                    })
                                                     .cursor_pointer()
                                                     .text_xs()
                                                     .font_weight(FontWeight::SEMIBOLD)
@@ -2591,6 +2886,16 @@ impl MainView {
                                                             .collect();
                                                         if !paths.is_empty() {
                                                             this.enqueue_download_paths(paths, cx);
+                                                        } else {
+                                                            this.banner = Some((
+                                                                false,
+                                                                this.t(
+                                                                    "暂不支持直接下载文件夹，请选择文件",
+                                                                    "Folder download is not supported yet; select files instead",
+                                                                )
+                                                                .to_string(),
+                                                            ));
+                                                            cx.notify();
                                                         }
                                                     }))
                                                     .child(
@@ -2606,15 +2911,15 @@ impl MainView {
                                                     .items_center()
                                                     .gap_1()
                                                     .h(px(28.))
-                                                    .px_2()
-                                                    .rounded_md()
+                                                    .px_2p5()
+                                                    .rounded_full()
                                                     .cursor_pointer()
                                                     .text_xs()
                                                     .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(theme::white_alpha(0.9))
+                                                    .text_color(theme::text_secondary())
                                                     .hover(|s| {
-                                                        s.bg(theme::white_alpha(0.16))
-                                                            .text_color(theme::bg_card())
+                                                        s.bg(theme::liquid_chip_hover())
+                                                            .text_color(theme::text_primary())
                                                     })
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.set_clipboard_selected(false, cx);
@@ -2629,15 +2934,15 @@ impl MainView {
                                                     .items_center()
                                                     .gap_1()
                                                     .h(px(28.))
-                                                    .px_2()
-                                                    .rounded_md()
+                                                    .px_2p5()
+                                                    .rounded_full()
                                                     .cursor_pointer()
                                                     .text_xs()
                                                     .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(theme::white_alpha(0.9))
+                                                    .text_color(theme::text_secondary())
                                                     .hover(|s| {
-                                                        s.bg(theme::white_alpha(0.16))
-                                                            .text_color(theme::bg_card())
+                                                        s.bg(theme::liquid_chip_hover())
+                                                            .text_color(theme::text_primary())
                                                     })
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.set_clipboard_selected(true, cx);
@@ -2655,15 +2960,15 @@ impl MainView {
                                                         .items_center()
                                                         .gap_1()
                                                         .h(px(28.))
-                                                        .px_2()
-                                                        .rounded_md()
+                                                        .px_2p5()
+                                                        .rounded_full()
                                                         .cursor_pointer()
                                                         .text_xs()
                                                         .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(theme::white_alpha(0.9))
+                                                        .text_color(theme::text_secondary())
                                                         .hover(|s| {
-                                                            s.bg(theme::white_alpha(0.16))
-                                                                .text_color(theme::bg_card())
+                                                            s.bg(theme::liquid_chip_hover())
+                                                                .text_color(theme::text_primary())
                                                         })
                                                         .on_click(cx.listener(
                                                             move |this, _, win, cx| {
@@ -2684,15 +2989,15 @@ impl MainView {
                                                     .items_center()
                                                     .gap_1()
                                                     .h(px(28.))
-                                                    .px_2()
-                                                    .rounded_md()
+                                                    .px_2p5()
+                                                    .rounded_full()
                                                     .cursor_pointer()
                                                     .text_xs()
                                                     .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(theme::white_alpha(0.9))
+                                                    .text_color(theme::text_secondary())
                                                     .hover(|s| {
-                                                        s.bg(theme::danger())
-                                                            .text_color(theme::bg_card())
+                                                        s.bg(theme::liquid_danger_hover_bg())
+                                                            .text_color(theme::danger())
                                                     })
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.start_delete_selected(cx);
@@ -2705,21 +3010,21 @@ impl MainView {
                                                     .mx_1()
                                                     .h(px(16.))
                                                     .w(px(1.))
-                                                    .bg(theme::white_alpha(0.18)),
+                                                    .bg(theme::liquid_divider()),
                                             )
                                             .child(
                                                 div()
                                                     .id("float-clear-sel")
                                                     .size(px(28.))
-                                                    .rounded_md()
+                                                    .rounded_full()
                                                     .cursor_pointer()
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
-                                                    .text_color(theme::white_alpha(0.75))
+                                                    .text_color(theme::text_muted())
                                                     .hover(|s| {
-                                                        s.bg(theme::white_alpha(0.16))
-                                                            .text_color(theme::bg_card())
+                                                        s.bg(theme::liquid_chip_hover())
+                                                            .text_color(theme::text_primary())
                                                     })
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.selected_names.clear();
@@ -2796,6 +3101,12 @@ impl MainView {
                     ),
             )
             .when_some(self.install_progress.clone(), |d, prog| {
+                let phase_text = match prog.phase {
+                    InstallPhase::Preparing => self.t("准备中", "Preparing"),
+                    InstallPhase::Pushing => self.t("推送中", "Pushing"),
+                    InstallPhase::Installing => self.t("安装中", "Installing"),
+                    InstallPhase::Done => self.t("已完成", "Done"),
+                };
                 d.child(
                     div()
                         .flex()
@@ -2807,7 +3118,7 @@ impl MainView {
                         .border_b_1()
                         .border_color(theme::border_subtle())
                         .text_xs()
-                        .child(format!("{} · {:?}", prog.apk_name, prog.phase))
+                        .child(format!("{} · {}", prog.apk_name, phase_text))
                         .child(format!("{}%", prog.percent)),
                 )
             })
@@ -2843,7 +3154,7 @@ impl MainView {
                     .children(filtered.into_iter().enumerate().map(|(i, app)| {
                         let pkg = app.package_name.clone();
                         let icon_key = format!("{}@{}", pkg, app.version_code);
-                        let app_icon = self.app_icons.get(&icon_key).and_then(|o| o.clone());
+                        let app_icon = self.app_icons.get(&icon_key).cloned();
                         let (mono_bg, mono_fg) = theme::app_monogram_colors(&pkg);
                         let short_name = pkg
                             .rsplit('.')
@@ -3520,7 +3831,7 @@ impl MainView {
                         let serial_tail = theme::serial_tail(&task.serial).to_string();
                         let time_str = theme::format_transfer_time(
                             task.finished_at.unwrap_or(task.created_at),
-                            self.tz_offset_minutes,
+                            self.local_tz_offset_minutes,
                         );
                         let duration_str = task.finished_at.map(|fin| {
                             let start = task.started_at.unwrap_or(task.created_at);
@@ -3812,7 +4123,48 @@ impl MainView {
 }
 
 impl Render for MainView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.lang != self.synced_placeholder_lang {
+            self.synced_placeholder_lang = self.lang;
+            let is_en = self.lang == Lang::En;
+            self.file_search_input.update(cx, |inp, cx| {
+                inp.set_placeholder(
+                    if is_en {
+                        "Search files in current directory..."
+                    } else {
+                        "搜索当前目录文件名..."
+                    },
+                    window,
+                    cx,
+                );
+            });
+            self.prompt_input.update(cx, |inp, cx| {
+                inp.set_placeholder(if is_en { "Enter name..." } else { "输入名称..." }, window, cx);
+            });
+            self.app_search_input.update(cx, |inp, cx| {
+                inp.set_placeholder(
+                    if is_en {
+                        "Search package name..."
+                    } else {
+                        "搜索包名..."
+                    },
+                    window,
+                    cx,
+                );
+            });
+            self.batch_shell_input.update(cx, |inp, cx| {
+                inp.set_placeholder(
+                    if is_en {
+                        "Enter adb shell command, e.g. getprop ro.product.model"
+                    } else {
+                        "输入 adb shell 命令，例如 getprop ro.product.model"
+                    },
+                    window,
+                    cx,
+                );
+            });
+        }
+
         let active_dev = self.current_device().cloned();
         let win_ctrl_hover_bg = cx.theme().secondary_hover;
         let win_ctrl_active_bg = cx.theme().secondary_active;
@@ -3826,6 +4178,16 @@ impl Render for MainView {
             .text_color(theme::text_primary())
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                 if this.resizing_sidebar {
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        // 鼠标在窗口外松开左键后回来，立即结束拖拽并持久化宽度，避免侧栏粘住光标
+                        this.resizing_sidebar = false;
+                        let w = this.sidebar_width;
+                        if let Ok(mut store) = this.core.settings.lock() {
+                            this.sidebar_width = store.set_sidebar_width(w);
+                        }
+                        cx.notify();
+                        return;
+                    }
                     let x: f32 = ev.position.x.into();
                     let next = x.clamp(
                         hash_core::settings::MIN_SIDEBAR_WIDTH,

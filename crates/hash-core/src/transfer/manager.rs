@@ -43,6 +43,8 @@ const PROGRESS_POLL_MS: u64 = 500;
 const PROGRESS_MIN_INTERVAL_MS: u128 = 100;
 const PROGRESS_MIN_PERCENT_STEP: f64 = 1.0;
 const TRANSFER_TIMEOUT_SECS: u64 = 6 * 3600;
+const OUTPUT_TAIL_CAP_BYTES: usize = 64 * 1024;
+static HISTORY_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -188,9 +190,11 @@ impl TransferManager {
             let _ = fs::create_dir_all(parent);
         }
         if let Ok(json) = serde_json::to_vec(&to_save) {
-            let tmp = path.with_extension("json.tmp");
-            if fs::write(&tmp, &json).is_ok() {
-                let _ = fs::rename(&tmp, path).or_else(|_| fs::write(path, &json));
+            let seq = HISTORY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
+            if fs::write(&tmp, &json).is_ok() && fs::rename(&tmp, path).is_err() {
+                let _ = fs::remove_file(&tmp);
+                let _ = fs::write(path, &json);
             }
         }
     }
@@ -252,6 +256,7 @@ impl TransferManager {
             true
         };
         if already_done {
+            let _guard = self.rt.as_ref().map(|h| h.enter());
             cb();
         }
     }
@@ -263,6 +268,10 @@ impl TransferManager {
             };
             guard.settled_callbacks.remove(task_id).unwrap_or_default()
         };
+        if callbacks.is_empty() {
+            return;
+        }
+        let _guard = self.rt.as_ref().map(|h| h.enter());
         for cb in callbacks {
             cb();
         }
@@ -380,7 +389,9 @@ impl TransferManager {
         local_dst: String,
     ) -> Result<TransferTask, &'static str> {
         let normalized_src = check_remote_path(&remote_src)?;
-        if !normalized_src.starts_with("/data/app/") {
+        let allowed_apk_root = normalized_src.starts_with("/data/app/")
+            || (normalized_src.starts_with("/mnt/expand/") && normalized_src.contains("/app/"));
+        if !allowed_apk_root || !normalized_src.ends_with(".apk") {
             return Err(E_PROTECTED_PATH);
         }
         let dst_path = Path::new(&local_dst);
@@ -703,13 +714,45 @@ impl TransferManager {
         configure_background_command(&mut cmd);
 
         let mut child = cmd.spawn().map_err(|_| E_SYNC_FAILED)?;
+        let mut stdout_pipe = child.stdout.take();
+        let stdout_handle = tokio::spawn(async move {
+            let mut tail = Vec::new();
+            let mut chunk = [0u8; 4096];
+            if let Some(ref mut pipe) = stdout_pipe {
+                loop {
+                    match pipe.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            tail.extend_from_slice(&chunk[..n]);
+                            if tail.len() > OUTPUT_TAIL_CAP_BYTES {
+                                let drop_n = tail.len() - OUTPUT_TAIL_CAP_BYTES;
+                                tail.drain(..drop_n);
+                            }
+                        }
+                    }
+                }
+            }
+            String::from_utf8_lossy(&tail).into_owned()
+        });
         let mut stderr_pipe = child.stderr.take();
         let stderr_handle = tokio::spawn(async move {
-            let mut buf = Vec::new();
+            let mut tail = Vec::new();
+            let mut chunk = [0u8; 4096];
             if let Some(ref mut pipe) = stderr_pipe {
-                let _ = pipe.read_to_end(&mut buf).await;
+                loop {
+                    match pipe.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            tail.extend_from_slice(&chunk[..n]);
+                            if tail.len() > OUTPUT_TAIL_CAP_BYTES {
+                                let drop_n = tail.len() - OUTPUT_TAIL_CAP_BYTES;
+                                tail.drain(..drop_n);
+                            }
+                        }
+                    }
+                }
             }
-            String::from_utf8_lossy(&buf).into_owned()
+            String::from_utf8_lossy(&tail).into_owned()
         });
 
         // 后台轮询 .adbfm-part 大小并节流广播进度
@@ -799,7 +842,23 @@ impl TransferManager {
 
         let _ = poll_stop.0.send(true);
         let _ = poll_handle.await;
-        let stderr = stderr_handle.await.unwrap_or_default();
+        let (stdout, stderr) = if wait_outcome.is_err() {
+            stdout_handle.abort();
+            stderr_handle.abort();
+            (String::new(), String::new())
+        } else {
+            (
+                stdout_handle.await.unwrap_or_default(),
+                stderr_handle.await.unwrap_or_default(),
+            )
+        };
+        let combined_output = if stdout.is_empty() {
+            stderr
+        } else if stderr.is_empty() {
+            stdout
+        } else {
+            format!("{}\n{}", stdout, stderr)
+        };
 
         let exit_code = match wait_outcome {
             Ok(code) => code,
@@ -809,7 +868,7 @@ impl TransferManager {
             }
         };
 
-        if let Some(err_code) = classify_transfer_error(exit_code, &stderr) {
+        if let Some(err_code) = classify_transfer_error(exit_code, &combined_output) {
             discard_part(&client, &adb_path, task.direction, &part_path).await;
             return Err(err_code);
         }
@@ -834,7 +893,7 @@ impl TransferManager {
             return Err(E_SYNC_FAILED);
         }
 
-        let final_bytes = parse_summary_bytes(&stderr)
+        let final_bytes = parse_summary_bytes(&combined_output)
             .or(task.total_bytes)
             .unwrap_or(0);
         Ok((final_bytes, preexisting))
@@ -923,7 +982,7 @@ async fn remote_size(client: &AdbClient, adb_path: &str, remote_path: &str) -> O
 
 fn local_size(local_path: &str) -> Option<u64> {
     let meta = fs::metadata(local_path).ok()?;
-    meta.is_file().then(|| meta.len())
+    meta.is_file().then_some(meta.len())
 }
 
 async fn remote_exists(client: &AdbClient, adb_path: &str, remote_path: &str) -> bool {
@@ -1121,6 +1180,56 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         let task = mgr.get("t-1").unwrap();
         assert_eq!(task.attempt, 1);
+    }
+
+    #[test]
+    fn cancel_queued_task_with_tokio_spawn_callback_from_non_tokio_thread_does_not_panic() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let bus = EventBus::new();
+        let adb = Arc::new(Mutex::new(AdbState::Checking));
+        let mgr = TransferManager::with_history(bus, adb, None, Some(rt.handle().clone()));
+
+        {
+            let mut guard = mgr.inner.lock().unwrap();
+            guard.tasks.push(TransferTask {
+                id: "t-99".to_string(),
+                serial: "SER1".to_string(),
+                direction: Direction::Pull,
+                src: "/sdcard/.adbfm/SER1/shot.png".to_string(),
+                dst: "C:/tmp/shot.png".to_string(),
+                total_bytes: Some(128),
+                done_bytes: 0,
+                status: TransferStatus::Queued,
+                error: None,
+                attempt: 0,
+                overwrote: None,
+                created_at: 1_700_000_000_000,
+                started_at: None,
+                finished_at: None,
+            });
+        }
+
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran_cb = Arc::clone(&ran);
+        mgr.on_task_settled("t-99", move || {
+            tokio::spawn(async move {
+                ran_cb.store(true, Ordering::SeqCst);
+            });
+        });
+
+        let mgr_ui = Arc::clone(&mgr);
+        std::thread::spawn(move || {
+            let canceled = mgr_ui.cancel("t-99");
+            assert!(canceled.is_some());
+        })
+        .join()
+        .expect("cancel queued task from non-tokio UI thread should not panic");
+
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(ran.load(Ordering::SeqCst));
     }
 
     #[test]

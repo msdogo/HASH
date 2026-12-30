@@ -113,7 +113,7 @@ fn gate_path(path: &str) -> Result<String, &'static str> {
     if path.split('/').any(|s| s == "..") {
         return Err(E_PATH_UNSAFE);
     }
-    if is_protected_remote_path(path) {
+    if is_protected_transfer_path(path) {
         return Err(E_PROTECTED_PATH);
     }
     check_remote_path(path)
@@ -242,8 +242,8 @@ async fn copy_one(
     source: &str,
     target: &str,
 ) -> Result<(), &'static str> {
-    let from = check_remote_path(source)?;
-    let to = check_remote_path(target)?;
+    let from = gate_path(source)?;
+    let to = gate_path(target)?;
     if is_remote_inside(&from, &to) {
         return Err(E_INTO_SELF);
     }
@@ -253,7 +253,9 @@ async fn copy_one(
     if stat_kind(client, adb_path, &to).await.is_some() {
         return Err(E_ALREADY_EXISTS);
     }
-    let cmd = format!("cp -a -- {} {}", shell_quote(&from)?, shell_quote(&to)?);
+    // Android `/sdcard`（FUSE/sdcardfs/vfat）不支持保留 uid/gid/权限，`cp -a` 容易返回 EPERM 误判失败；
+    // 改用 POSIX `cp -R -P` 递归复制并保留软链接，不强行 chown/chmod。
+    let cmd = format!("cp -R -P -- {} {}", shell_quote(&from)?, shell_quote(&to)?);
     let res = run_shell(client, adb_path, &cmd).await;
     if res.code != Some(0) {
         return Err(classify_failure(&res.stderr));
@@ -457,7 +459,7 @@ pub async fn remove_facts(
         if lines.len() != chunk.len() {
             return Err(E_OP_FAILED);
         }
-        for (path, code) in chunk.iter().zip(lines.into_iter()) {
+        for (path, code) in chunk.iter().zip(lines) {
             match code {
                 "M" => blocked.push(OpItemResult::fail(remote_base_name(path), E_NOT_FOUND)),
                 "F" | "L" | "D" | "N" => {
@@ -553,5 +555,17 @@ mod tests {
             Err(E_PROTECTED_PATH)
         );
         assert_eq!(gate_parent_dir("/sdcard/../system"), Err(E_PATH_UNSAFE));
+    }
+
+    #[test]
+    fn gate_path_blocks_system_subtrees_and_allows_user_files() {
+        assert_eq!(gate_path("/system/build.prop"), Err(E_PROTECTED_PATH));
+        assert_eq!(gate_path("/data/local/tmp/foo"), Err(E_PROTECTED_PATH));
+        assert_eq!(gate_path("/vendor/etc/hosts"), Err(E_PROTECTED_PATH));
+        assert_eq!(gate_path("/sdcard"), Err(E_PROTECTED_PATH));
+        assert_eq!(
+            gate_path("/sdcard/Download/photo.jpg").as_deref(),
+            Ok("/sdcard/Download/photo.jpg")
+        );
     }
 }

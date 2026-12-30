@@ -122,14 +122,27 @@ impl SettingsView {
 
     fn pick_download_dir(&mut self, cx: &mut Context<Self>) {
         let initial = self.data.download_dir.clone();
-        let mut dialog = rfd::FileDialog::new();
-        if !initial.is_empty() {
-            dialog = dialog.set_directory(initial);
-        }
-        if let Some(picked) = dialog.pick_folder() {
-            let dir_str = picked.to_string_lossy().to_string();
-            self.apply_and_emit(cx, |s| s.set_download_dir(&dir_str).map(|_| ()));
-        }
+        let rt = self.core.rt.clone();
+        cx.spawn(async move |this, cx| {
+            let picked = rt
+                .spawn(async move {
+                    let mut dialog = rfd::AsyncFileDialog::new();
+                    if !initial.is_empty() {
+                        dialog = dialog.set_directory(initial);
+                    }
+                    dialog.pick_folder().await.map(|h| h.path().to_path_buf())
+                })
+                .await
+                .ok()
+                .flatten();
+            if let Some(dir) = picked {
+                let dir_str = dir.to_string_lossy().to_string();
+                let _ = this.update(cx, |view, cx| {
+                    view.apply_and_emit(cx, |s| s.set_download_dir(&dir_str).map(|_| ()));
+                });
+            }
+        })
+        .detach();
     }
 
     fn render_section_card(title: &str, body: impl IntoElement) -> Div {

@@ -50,7 +50,7 @@ function printFailure(reason) {
   console.error('     ' + DEST)
   console.error('  2) 手动下载 ' + ZIP_URL + '，解压后同样把 platform-tools/ 内容拷过去')
   console.error('')
-  console.error('放好后重新运行：npm run fetch-platform-tools（会校验 adb version 后直接通过）')
+  console.error('放好后重新运行：node scripts/fetch-platform-tools.mjs（会校验 adb version 后直接通过）')
 }
 
 /** 打印指引并抛出失败信号（不在这里 exit，交给 finally 清理后再退出）。 */

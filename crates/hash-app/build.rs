@@ -9,6 +9,8 @@ fn main() {
         }
         res.set("ProductName", "HASH");
         res.set("FileDescription", "HASH - Pure-Rust ADB File Manager & Scrcpy Mirror");
-        let _ = res.compile();
+        if let Err(err) = res.compile() {
+            println!("cargo:warning=failed to compile Windows icon/version resources: {}", err);
+        }
     }
 }

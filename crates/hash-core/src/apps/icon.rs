@@ -12,8 +12,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 use crate::adb::client::{configure_background_command, AdbClient};
@@ -75,6 +77,8 @@ pub fn load_cached_icon(cache_dir: &Path, pkg: &str, version_code: i64) -> Optio
     None
 }
 
+static ICON_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 fn save_cached_icon(cache_dir: &Path, pkg: &str, version_code: i64, icon: &AppIconData) {
     let _ = fs::create_dir_all(cache_dir);
     let base = cache_file_base(cache_dir, pkg, version_code);
@@ -83,13 +87,15 @@ fn save_cached_icon(cache_dir: &Path, pkg: &str, version_code: i64, icon: &AppIc
         AppIconFormat::Webp => "webp",
     };
     let path: PathBuf = cache_dir.join(format!("{}.{}", base, ext));
-    let tmp = path.with_extension("tmp");
-    if fs::write(&tmp, &icon.bytes).is_ok() {
-        let _ = fs::rename(&tmp, &path).or_else(|_| fs::write(&path, &icon.bytes));
+    let seq = ICON_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = cache_dir.join(format!("{}.{}.{}.tmp", base, std::process::id(), seq));
+    if fs::write(&tmp, &icon.bytes).is_ok() && fs::rename(&tmp, &path).is_err() {
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::write(&path, &icon.bytes);
     }
 }
 
-/// 通过 `adb -s <serial> exec-out unzip -p <apk> <entry>` 原始二进制流读取 APK 内指定文件。
+/// 通过 `adb -s <serial> exec-out unzip -p <apk> <entry>` 原始二进制流读取 APK 内指定文件（流式封顶，防止超大文件撑爆内存）。
 async fn exec_out_unzip_entry(
     serial: &str,
     adb_path: &str,
@@ -109,15 +115,39 @@ async fn exec_out_unzip_entry(
         .kill_on_drop(true);
     configure_background_command(&mut cmd);
 
-    let child = cmd.spawn().ok()?;
-    let output = tokio::time::timeout(ICON_CMD_TIMEOUT, child.wait_with_output())
-        .await
-        .ok()?
-        .ok()?;
-    if !output.status.success() || output.stdout.is_empty() || output.stdout.len() > max_bytes {
-        return None;
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout_pipe = child.stdout.take()?;
+
+    let read_res = tokio::time::timeout(ICON_CMD_TIMEOUT, async {
+        let mut buf = Vec::with_capacity(max_bytes.min(64 * 1024));
+        let mut chunk = [0u8; 8192];
+        loop {
+            match stdout_pipe.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if buf.len().saturating_add(n) > max_bytes {
+                        return None;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(_) => return None,
+            }
+        }
+        let status = child.wait().await.ok()?;
+        if !status.success() || buf.is_empty() {
+            return None;
+        }
+        Some(buf)
+    })
+    .await;
+
+    match read_res {
+        Ok(Some(bytes)) => Some(bytes),
+        _ => {
+            let _ = child.kill().await;
+            None
+        }
     }
-    Some(output.stdout)
 }
 
 /// 从设备提取指定应用的图标（带磁盘缓存）。
@@ -412,8 +442,10 @@ fn parse_string_pool(chunk: &[u8]) -> Vec<String> {
             let byte_len = char_len.saturating_mul(2);
             if let Some(sl) = chunk.get(p..p.saturating_add(byte_len)) {
                 let units: Vec<u16> = sl
-                    .chunks_exact(2)
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
                     .collect();
                 out.push(String::from_utf16_lossy(&units));
             } else {
@@ -576,10 +608,9 @@ fn parse_adaptive_icon_drawable_ids(axml: &[u8]) -> Vec<u32> {
                         if val_type == 0x01
                             && val_data != 0
                             && (a_res_id == ATTR_DRAWABLE || a_name == "drawable" || a_name == "src")
+                            && !out.contains(&val_data)
                         {
-                            if !out.contains(&val_data) {
-                                out.push(val_data);
-                            }
+                            out.push(val_data);
                         }
                     }
                 }

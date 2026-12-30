@@ -432,17 +432,24 @@ impl SettingsStore {
     }
 
     fn persist(&self) -> Result<(), &'static str> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SETTINGS_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
         if let Some(parent) = self.file_path.parent() {
             fs::create_dir_all(parent).map_err(|_| E_UNKNOWN)?;
         }
         let serialized = serde_json::to_string_pretty(&Value::Object(self.raw.clone()))
             .map_err(|_| E_UNKNOWN)?;
-        let tmp_path = self.file_path.with_extension("json.tmp");
-        fs::write(&tmp_path, serialized).map_err(|_| E_UNKNOWN)?;
-        fs::rename(&tmp_path, &self.file_path).map_err(|_| {
+        let seq = SETTINGS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = self
+            .file_path
+            .with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
+        fs::write(&tmp_path, &serialized).map_err(|_| E_UNKNOWN)?;
+        if fs::rename(&tmp_path, &self.file_path).is_err() {
             let _ = fs::remove_file(&tmp_path);
-            E_UNKNOWN
-        })
+            fs::write(&self.file_path, &serialized).map_err(|_| E_UNKNOWN)?;
+        }
+        Ok(())
     }
 }
 

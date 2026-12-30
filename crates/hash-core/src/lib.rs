@@ -120,7 +120,7 @@ impl CoreContext {
             devices: Arc::clone(&devices),
             adb_state: Arc::clone(&adb_state),
             transfer,
-            capture,
+            capture: Arc::clone(&capture),
             drag,
             apps,
             batch,
@@ -132,7 +132,7 @@ impl CoreContext {
         });
 
         let _guard = rt.enter();
-        start_device_tracker(bus, resource_dirs, devices, adb_state, mirror);
+        start_device_tracker(bus, resource_dirs, devices, adb_state, mirror, capture);
         ctx
     }
 
@@ -198,21 +198,24 @@ fn discover_resource_dirs() -> Vec<PathBuf> {
             }
         }
     }
-    let dev_resources = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("resources");
-    let dev_resources = std::fs::canonicalize(&dev_resources)
-        .map(|p| {
-            #[cfg(target_os = "windows")]
-            if let Some(stripped) = p.to_string_lossy().strip_prefix(r"\\?\") {
-                return PathBuf::from(stripped);
-            }
-            p
-        })
-        .unwrap_or(dev_resources);
-    if dev_resources.is_dir() && !dirs.contains(&dev_resources) {
-        dirs.push(dev_resources);
+    #[cfg(debug_assertions)]
+    {
+        let dev_resources = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("resources");
+        let dev_resources = std::fs::canonicalize(&dev_resources)
+            .map(|p| {
+                #[cfg(target_os = "windows")]
+                if let Some(stripped) = p.to_string_lossy().strip_prefix(r"\\?\") {
+                    return PathBuf::from(stripped);
+                }
+                p
+            })
+            .unwrap_or(dev_resources);
+        if dev_resources.is_dir() && !dirs.contains(&dev_resources) {
+            dirs.push(dev_resources);
+        }
     }
     dirs
 }

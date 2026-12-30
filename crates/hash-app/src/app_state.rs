@@ -6,6 +6,7 @@ use std::sync::Arc;
 use gpui_kit::base::Root;
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
+use hash_core::i18n::Lang;
 use hash_core::mirror::args::{
     scale_ratio, video_size_for, window_fit_size, DEFAULT_MAX_SIZE, DEFAULT_WINDOW_MAX_HEIGHT,
 };
@@ -58,6 +59,12 @@ pub fn open_settings_window(cx: &mut App) {
     cx.global_mut::<HashGlobal>().settings_window = Some(WindowSlot::Opening);
 
     let core = HashGlobal::core(cx);
+    let is_en = core
+        .settings
+        .lock()
+        .map(|s| Lang::from_code(&s.get_language()) == Lang::En)
+        .unwrap_or(false);
+    let settings_title = if is_en { "HASH - Settings" } else { "HASH - 设置" };
     let bounds = Bounds::centered(None, size(px(760.), px(700.)), cx);
     let mut options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -66,15 +73,15 @@ pub fn open_settings_window(cx: &mut App) {
         ..TitleBar::window_options()
     };
     if let Some(ref mut tb) = options.titlebar {
-        tb.title = Some("HASH - 设置".into());
+        tb.title = Some(settings_title.into());
     }
 
     let task = cx.open_window(options, move |window, cx| {
-        window.set_window_title("HASH - 设置");
+        window.set_window_title(settings_title);
         #[cfg(target_os = "windows")]
         if let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window) {
             if let raw_window_handle::RawWindowHandle::Win32(win32) = handle.as_raw() {
-                crate::tray_win::apply_window_icon(win32.hwnd.get() as isize);
+                crate::tray_win::apply_window_icon(win32.hwnd.get());
             }
         }
         let view = cx.new(|cx| SettingsView::new(Arc::clone(&core), window, cx));
@@ -82,7 +89,7 @@ pub fn open_settings_window(cx: &mut App) {
     });
     cx.spawn(async move |cx| match task.await {
         Ok(handle) => {
-            let _ = cx.update(|cx| {
+            cx.update(|cx| {
                 let slot = &mut cx.global_mut::<HashGlobal>().settings_window;
                 if matches!(slot, Some(WindowSlot::Opening)) {
                     *slot = Some(WindowSlot::Open(handle));
@@ -94,7 +101,7 @@ pub fn open_settings_window(cx: &mut App) {
             });
         }
         Err(_) => {
-            let _ = cx.update(|cx| {
+            cx.update(|cx| {
                 let slot = &mut cx.global_mut::<HashGlobal>().settings_window;
                 if matches!(slot, Some(WindowSlot::Opening)) {
                     *slot = None;
@@ -140,12 +147,15 @@ pub fn open_mirror_window(session: MirrorSession, cx: &mut App) {
 
     let core = HashGlobal::core(cx);
     let (win_w, win_h) = if cfg!(target_os = "windows") {
-        let win_scale = core
+        let (win_scale, max_size) = core
             .settings
             .lock()
-            .map(|s| s.get_window_scale())
-            .unwrap_or(hash_core::settings::MirrorWindowScale::Medium);
-        let video = video_size_for(session.screen, DEFAULT_MAX_SIZE);
+            .map(|s| (s.get_window_scale(), s.get_mirror_max_size()))
+            .unwrap_or((
+                hash_core::settings::MirrorWindowScale::Medium,
+                DEFAULT_MAX_SIZE,
+            ));
+        let video = video_size_for(session.screen, max_size);
         let (w, h) = window_fit_size(
             video.width,
             video.height,
@@ -177,7 +187,7 @@ pub fn open_mirror_window(session: MirrorSession, cx: &mut App) {
     });
     cx.spawn(async move |cx| match task.await {
         Ok(handle) => {
-            let _ = cx.update(|cx| {
+            cx.update(|cx| {
                 let slots = &mut cx.global_mut::<HashGlobal>().mirror_windows;
                 if matches!(slots.get(&serial), Some(WindowSlot::Opening)) {
                     slots.insert(serial, WindowSlot::Open(handle));
@@ -190,7 +200,7 @@ pub fn open_mirror_window(session: MirrorSession, cx: &mut App) {
             });
         }
         Err(_) => {
-            let _ = cx.update(|cx| {
+            cx.update(|cx| {
                 let slots = &mut cx.global_mut::<HashGlobal>().mirror_windows;
                 if matches!(slots.get(&serial), Some(WindowSlot::Opening)) {
                     slots.remove(&serial);
